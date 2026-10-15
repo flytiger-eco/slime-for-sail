@@ -1,0 +1,218 @@
+# Slime-for-SAIL v0.3.0 PPU Docker Image
+#
+# Derived from the open-source slime project's docker/Dockerfile (tag v0.3.0):
+#   https://github.com/THUDM/slime/blob/v0.3.0/docker/Dockerfile
+# with PPU (SAIL) adaptations on top.
+#
+# Build (run from the repository root; the PPU sglang patch is committed at
+# docker/ppu_patch/<PATCH_VERSION>/sglang.patch, no extra attachment needed):
+#   docker build -f docker/Dockerfile.ppu -t slime-sail:v0.3.0 \
+#     --network=host .
+
+
+FROM pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.10.0-ubuntu24.04-cuda13.0-rlbase0.5.12-py312-20261008
+
+ARG http_proxy
+ARG https_proxy
+ARG no_proxy
+
+ARG PATCH_VERSION=latest
+ARG MEGATRON_COMMIT=1dcf0dafa884ad52ffb243625717a3471643e087
+# Megatron-Bridge revision from the same day as MEGATRON_COMMIT (the pair must stay in sync).
+ARG MEGATRON_BRIDGE_COMMIT=ccd05ead6e104d923c4d4ac03b7f875346ddce97
+# Torch Memory Saver revision validated with this image (same commit slime master pins).
+ARG TMS_COMMIT=8d30c59ca12a68d9deccbc9c6599076a1218cbc5
+ARG SLIME_COMMIT=v0.3.0
+
+WORKDIR /root/
+
+# =====================================================================
+# Step 1: Environment configuration
+# =====================================================================
+
+# Proxy does SSL interception; skip verification globally.
+RUN git config --global http.sslVerify false && \
+    pip config set global.trusted-host "pkg.flytiger-eco.com mirrors.aliyun.com pypi.org files.pythonhosted.org"
+
+# wgetrc: skip SSL verification (apex setup.py uses wget internally)
+RUN echo 'check_certificate = off' > /etc/wgetrc && \
+    echo 'check_certificate = off' >> /root/.wgetrc
+
+# =====================================================================
+# Step 2: Install dependencies
+# =====================================================================
+
+# Ray upgrade (base image has older ray)
+RUN pip uninstall -y ray && \
+    pip install "ray[default]==2.54" -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com
+
+# Transformer Engine + apex (from flytiger PyPI source)
+# NOTE: the base image ships transformer-engine 2.5+v0.1.0.ppu2.2.0, which fails to import
+# (upstream nvidia include-dir lookup crash), so it is replaced by the flytiger PPU build;
+# apex is unpinned and resolves to the newest flytiger build.
+RUN pip install --no-build-isolation --no-deps \
+    -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
+    "transformer_engine[pytorch]==2.16+v0.1.0.ppu2.2.0" apex
+
+# Torch Memory Saver (overrides base image version)
+RUN TMS_CUDA_MAJOR="${TMS_CUDA_MAJOR:-$(python -c 'import torch; print(torch.version.cuda.split(".")[0])')}" && \
+    export TMS_CUDA_MAJOR && \
+    pip install git+https://github.com/zhuzilin/torch_memory_saver.git@${TMS_COMMIT} --no-cache-dir --force-reinstall
+
+# TMS cu13→cu12 symlink fallback (slime v0.3.0 hardcodes cu12 in lookup)
+RUN SP=/usr/local/lib/python3.12/site-packages && \
+    if [ -f "$SP/torch_memory_saver_hook_mode_preload_cu13.abi3.so" ] && \
+       [ ! -f "$SP/torch_memory_saver_hook_mode_preload_cu12.abi3.so" ]; then \
+        ln -sf torch_memory_saver_hook_mode_preload_cu13.abi3.so \
+               "$SP/torch_memory_saver_hook_mode_preload_cu12.abi3.so"; \
+    fi
+
+# Megatron-LM
+RUN git config --global http.postBuffer 524288000 && \
+    git config --global http.version HTTP/1.1 && \
+    git clone --depth 1 https://github.com/NVIDIA/Megatron-LM.git && \
+    cd /root/Megatron-LM && \
+    git fetch --depth 1 origin ${MEGATRON_COMMIT} && \
+    git checkout FETCH_HEAD && \
+    pip install -e . --no-deps
+
+# nvidia-modelopt + onnxscript + typer. onnxscript must be installed before the
+# Megatron-Bridge step below, whose import chain (megatron.core → transformer_engine.pytorch
+# → onnx_extensions) depends on it.
+RUN pip install nvidia-modelopt --no-build-isolation -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com && \
+    pip install onnxscript "typer==0.25.1" --no-build-isolation -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com
+
+# Megatron-Bridge, pinned to the same day as MEGATRON_COMMIT (see ARG note above)
+RUN git clone --depth 1 --branch bridge https://github.com/radixark/Megatron-Bridge.git /root/Megatron-Bridge && \
+    cd /root/Megatron-Bridge && \
+    git fetch --depth 1 origin ${MEGATRON_BRIDGE_COMMIT} && \
+    git checkout FETCH_HEAD && \
+    git submodule update --init --recursive --depth 1 && \
+    pip install . --no-deps --no-build-isolation
+
+# mbridge
+RUN git clone --depth 1 https://github.com/ISEEKYAN/mbridge.git /root/mbridge && \
+    cd /root/mbridge && \
+    git fetch --depth 1 origin 89eb10887887bc74853f89a4de258c0702932a1c && \
+    git checkout FETCH_HEAD && \
+    pip install -U "setuptools>=77" wheel -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com && \
+    pip install . --no-deps -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com
+
+# sgl-router (zhuzilin fork release wheel). Downloaded with wget --no-check-certificate:
+# the build proxy intercepts TLS so pip cannot fetch the GitHub URL directly, and the
+# wheel filename must be preserved for pip to accept the local file.
+RUN cd /tmp && \
+    wget --no-check-certificate https://github.com/zhuzilin/sgl-router/releases/download/v0.3.2-5f8d397/sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl && \
+    pip install sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl --no-deps --force-reinstall && \
+    rm -f sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl
+RUN python -c "import sglang_router; assert 'slime' in sglang_router.__version__"
+
+# =====================================================================
+# Step 3: Install slime
+# =====================================================================
+
+RUN git clone --depth 1 --branch ${SLIME_COMMIT} https://github.com/THUDM/slime.git /root/slime && \
+    cd /root/slime && \
+    pip install -e . --no-deps && \
+    cp requirements.txt /tmp/requirements.txt
+
+RUN pip install --ignore-installed PyJWT -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com && \
+    pip install -r /tmp/requirements.txt -i https://mirrors.aliyun.com/pypi/simple --trusted-host mirrors.aliyun.com
+
+# int4_qat kernel
+RUN cd /root/slime/slime/backends/megatron_utils/kernels/int4_qat && \
+    pip install . --no-build-isolation
+
+# =====================================================================
+# Step 4: Apply patches
+# =====================================================================
+
+# Megatron patch: fixes for PPU compatibility
+RUN cd /root/Megatron-LM/ && \
+    cp /root/slime/docker/patch/${PATCH_VERSION}/megatron.patch . && \
+    git update-index --refresh && \
+    git apply megatron.patch --3way && \
+    if grep -R -n '^<<<<<<< ' .; then \
+      echo "Megatron patch failed to apply cleanly. Please resolve conflicts." && \
+      exit 1; \
+    fi && \
+    rm megatron.patch
+
+# PPU SGLang patch: kept in-repo at docker/ppu_patch/${PATCH_VERSION}/sglang.patch
+# (build context = repo root). It is the official patch set shipped in slime v0.3.0
+# (same files as docker/patch/${PATCH_VERSION}/sglang.patch in the cloned slime) with
+# PPU (SAIL) SGLang 0.5.12 adaptations on top. Changes include: /weight_version fix
+# (404 → model_info), /post_process_weights (Marlin re-quant support),
+# SLIME_ENABLE_PROFILING, deep_gemm group-gemm execution hook, nvlink-ipc mamba fixes, etc.
+# Applied to the installed sglang package: sglang/srt/... → strip a/ + python/ prefixes via -p2
+COPY docker/ppu_patch/${PATCH_VERSION}/sglang.patch /tmp/ppu-sglang.patch
+RUN cd /usr/local/lib/python3.12/site-packages && \
+    git apply -p2 --verbose /tmp/ppu-sglang.patch && \
+    rm /tmp/ppu-sglang.patch
+
+# =====================================================================
+# PPU compatibility patches: package adjustments + slime source changes
+# =====================================================================
+
+# Remove the legacy fla 1.0.0 SAIL kernel package from the base image: it has been
+# renamed to "pla", and its top-level "fla" symbols conflict with the training-side
+# flash-linear-attention.
+RUN pip uninstall -y fla || true; \
+    SP=/usr/local/lib/python3.12/site-packages; \
+    rm -rf $SP/fla $SP/fla-1.0.0.dist-info
+
+# Remove flash_attn_4 (FA4): the base image layers its CuTe kernels into the flash_attn
+# namespace (flash_attn/cute/...); TE 2.16 detects them and routes attention through the
+# FA4 path, but the CuTe DSL only targets SM90/SM100/SM120 and its kernels fail to compile
+# on PPU (e.g. pack_gqa "unable to compute crd2idx"). Purging FA4 makes TE fall back to
+# FA3 (flash_attn_3), which is the platform-supported fast path.
+RUN pip uninstall -y flash_attn_4 || true; \
+    rm -rf /usr/local/lib/python3.12/site-packages/flash_attn/cute
+
+# PPU SAIL linear-attention kernels: pla + flash-linear-attention (flytiger PyPI wheel builds)
+RUN pip install pla==1.0.0 flash_linear_attention==0.4.1 \
+    -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --trusted-host pkg.flytiger-eco.com
+
+# PPU triton: the base image ships vanilla triton 3.6.0.
+# Its nvidia backend activates on PPU and cannot load JIT-compiled kernels
+# ("Triton Error [CUDA]: invalid argument", e.g. for sglang's gdn_fused_proj and
+# write_req_to_token_pool kernels), which breaks every rollout engine at runtime.
+# Replace it with the flytiger PPU build of the same 3.6.0 line: it adds
+# triton/backends/ppu (hggc/hgbin support) and disables the nvidia backend.
+# Keep this as the last pip install in the file so nothing can replace it.
+RUN pip install --no-deps "triton==3.6.0+v0.3.0.ppu2.2.0" \
+    -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --trusted-host pkg.flytiger-eco.com
+
+# Patch 1: update_weight_from_tensor.py - add per-chunk gloo barrier before ipc_collect
+RUN F=/root/slime/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py && \
+    grep -A1 "del long_lived_tensors, hf_named_tensors" $F | grep -q "dist.barrier" || \
+    sed -i '/^            del long_lived_tensors, hf_named_tensors$/a\            dist.barrier(group=get_gloo_group())' $F
+
+# Patch 2: hf_weight_iterator_bridge.py - accept the pinned Megatron-Bridge's 2-tuples
+# (v0.3.0 expects 3-tuples; embed/lm_head Megatron names are synthesized). Fixed
+# upstream in v0.3.1 (#2251), which removed megatron-bridge entirely.
+RUN printf '%s\n' \
+    'f = "/root/slime/slime/backends/megatron_utils/update_weight/hf_weight_iterator_bridge.py"' \
+    's = open(f).read()' \
+    'old = "                for hf_param_name, weight, megatron_param_name in named_weights:\n"' \
+    'assert s.count(old) == 1, "FAIL: expected exactly one unpack line, got %d" % s.count(old)' \
+    'new = """                # bridge-2tuple-fallback: pinned bridge yields 2-tuples (hf_name, weight);' \
+    '                # keep the remove_padding vocab trim working for embed/lm_head and let' \
+    '                # quantize_params passthrough when the real Megatron name is absent.' \
+    '                for _item in named_weights:' \
+    '                    hf_param_name, weight = _item[0], _item[1]' \
+    '                    megatron_param_name = (' \
+    '                        _item[2]' \
+    '                        if len(_item) == 3 and isinstance(_item[2], str)' \
+    '                        else {' \
+    '                            "model.embed_tokens.weight": "embedding.word_embeddings.weight",' \
+    '                            "lm_head.weight": "output_layer.weight",' \
+    '                        }.get(hf_param_name, "")' \
+    '                    )' \
+    '"""' \
+    'new_s = s.replace(old, new)' \
+    'compile(new_s, f, "exec")' \
+    'open(f, "w").write(new_s)' \
+    'print("Patch 2 (bridge 2-tuple fallback) applied OK")' \
+    > /tmp/patch_bridge_2tuple.py && python3 /tmp/patch_bridge_2tuple.py
+
