@@ -1,3 +1,5 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
 diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
 index e884aaa9d..0fcdb59e4 100644
 --- a/python/sglang/srt/configs/model_config.py
