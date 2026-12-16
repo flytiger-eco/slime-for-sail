@@ -1,0 +1,1030 @@
+# Overlay workflow: PPU (SAIL) CI on Zhenwu 810E.
+#
+# - CPU/agent unit tests always run on ubuntu-latest (mirrors native
+#   cpu-unittest + agent-test dependency setup).
+# - GPU suites are gated by the native PR labels (run-ci-sglang-config,
+#   run-ci-megatron, run-ci-precision, run-ci-ckpt) or workflow_dispatch, and
+#   run through flytiger-eco/shared-workflows/cluster-task on the Zhenwu 810E queue.
+# - Test matrices are derived at runtime from the native pr-test.yml by
+#   .github/scripts/ppu/ci_cases.py.
+# - Known failures/border cases are excused only by signature via
+#   .github/scripts/ppu/classify_result.py (see known_failures.txt).
+name: ppu-linux-810-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Optional image override; skips published image resolution"
+        required: false
+        default: ""
+      infinite_run:
+        description: "Run training infinitely"
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    branches:
+      - v*
+    types: [opened, reopened, synchronize, labeled]
+    paths:
+      - ".github/workflows/ppu-linux-810-test.yml"
+      - ".github/scripts/ppu/**"
+      - "tests/**"
+      - "slime/**"
+      - "docker/Dockerfile.ppu"
+      - "docker/patch/**"
+      - "docker/ppu_patch/**"
+  push:
+    branches:
+      - v*
+    paths:
+      - ".github/workflows/ppu-linux-810-test.yml"
+      - ".github/scripts/ppu/**"
+      - "tests/**"
+      - "slime/**"
+      - "docker/Dockerfile.ppu"
+      - "docker/patch/**"
+      - "docker/ppu_patch/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NAMESPACE: ppu-sched
+  HOST_VOLUMES: "/nas_aisw:/nas_aisw"
+  SOURCE_DIR: /workspace/source
+  NODE_SELECTOR: "board-type=OAM-810E"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare PPU matrices
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sglang_config_matrix: ${{ steps.matrix.outputs.sglang_config_matrix }}
+      megatron_matrix: ${{ steps.matrix.outputs.megatron_matrix }}
+      precision_matrix: ${{ steps.matrix.outputs.precision_matrix }}
+      ckpt_matrix: ${{ steps.matrix.outputs.ckpt_matrix }}
+    steps:
+      - name: Checkout slime-for-sail
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build matrices from native pr-test.yml
+        id: matrix
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/ppu/ci_cases.py --summary
+          for spec in \
+            "sglang_config_matrix:e2e-test-sglang-config" \
+            "megatron_matrix:e2e-test-megatron" \
+            "precision_matrix:e2e-test-precision" \
+            "ckpt_matrix:e2e-test-ckpt"; do
+            key="${spec%%:*}"
+            job="${spec#*:}"
+            value="$(python3 .github/scripts/ppu/ci_cases.py --job "${job}" --format matrix)"
+            echo "${key}=${value}" >> "$GITHUB_OUTPUT"
+          done
+
+  cpu:
+    name: ppu-cpu-unit-test
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout slime-for-sail
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pytest numpy packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors psutil
+          pip install transformers wandb zstandard
+
+      - name: Install straw for queue tests
+        run: python -m pip install --upgrade --no-deps --only-binary=straw-queue straw-queue
+
+      - name: Install slime
+        run: cd "$GITHUB_WORKSPACE" && pip install -e . --no-deps
+
+      - name: Execute PPU CPU cases
+        env:
+          GITHUB_COMMIT_NAME: ${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}
+          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+          SLIME_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.infinite_run) || 'false' }}
+        run: bash .github/scripts/ppu/run_cpu_cases.sh
+
+      - name: Upload CPU logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-cpu-logs-${{ github.run_attempt }}
+          path: /tmp/ppu-cpu-logs
+          if-no-files-found: warn
+
+  ppu-e2e-sglang-config:
+    name: ppu-e2e-sglang-config / ${{ matrix.id }}
+    needs: prepare
+    if: (github.event_name == 'workflow_dispatch') || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'run-ci-sglang-config'))
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 630
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJson(needs.prepare.outputs.sglang_config_matrix) }}
+
+    steps:
+      - name: Checkout slime-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout slime-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Dockerfile.ppu presence
+        id: has_dockerfile
+        run: |
+          if test -f docker/Dockerfile.ppu; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "${{ inputs.image }}" ]; then
+              echo "Zhenwu 810E UT skipped: docker/Dockerfile.ppu is absent; no tests were run for ${{ matrix.id }}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Use manual image override
+        id: manual_image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.image != '' }}
+        run: echo "image=${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.manual_image.outputs.image == '' }}
+        id: image
+        timeout-minutes: 240
+        uses: actions/github-script@v7
+        env:
+          # the runner's custom container does not mount the workflow event
+          # file (GITHUB_EVENT_PATH is absent), so context.payload is
+          # unavailable; pass the event context through step env, which is
+          # evaluated on the runner side before the container starts
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const workflow = { ...context.repo, workflow_id: 'ppu-docker-build.yml', per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `ppu-image-publication-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, 'ppu-image-publication.json',
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            // Fork builds cannot publish, so waiting for them cannot provide a test image.
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              // Allow the 180-minute build plus 30 minutes of queueing.
+              const deadline = Date.now() + 210 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; UT cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed('no compatible published image found; run Build Slime Image with publishing enabled');
+
+      - name: "Zhenwu 810E run test case"
+        if: ${{ steps.manual_image.outputs.image != '' || steps.image.outputs.image != '' }}
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: ${{ matrix.num_gpus }}
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ steps.manual_image.outputs.image || steps.image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 180
+          command: |
+            bash <<'PPU_SLIME_TEST'
+            set -uo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            git config --global --add safe.directory "${PWD}" || true
+            echo "=== environment self-check ==="
+            echo "hostname=$(hostname) node=${NODE_NAME:-unknown} case=${{ matrix.id }}"
+            python --version
+            (cd /tmp && python -c "import torch; print('torch', torch.__version__, torch.__file__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())") || true
+            ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
+            export CASE_ID="${{ matrix.id }}"
+            export TEST_FILE="${{ matrix.test_file }}"
+            export TEST_ARGS="${{ matrix.test_args }}"
+            export NUM_GPUS="${{ matrix.num_gpus }}"
+            export EXPECT="${{ matrix.expect }}"
+            export STRAW="${{ matrix.straw }}"
+            export SLIME_TEST_USE_DEEPEP="${{ matrix.use_deepep }}"
+            export SLIME_TEST_USE_FP8_ROLLOUT="${{ matrix.use_fp8_rollout }}"
+            export SLIME_TEST_ENABLE_EVAL="${{ matrix.enable_eval }}"
+            export SLIME_TEST_ENABLE_INFINITE_RUN="${{ (github.event_name == 'workflow_dispatch' && inputs.infinite_run) || 'false' }}"
+            export GITHUB_COMMIT_NAME="${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}"
+            echo "=== run slime PPU test case ==="
+            bash .github/scripts/ppu/run_test_cases.sh
+            rc=$?
+            echo "[ppu-slime-test] done (exit=$rc)"
+            exit $rc
+            PPU_SLIME_TEST
+
+  ppu-e2e-megatron:
+    name: ppu-e2e-megatron / ${{ matrix.id }}
+    needs: prepare
+    if: (github.event_name == 'workflow_dispatch') || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'run-ci-megatron'))
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 630
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJson(needs.prepare.outputs.megatron_matrix) }}
+
+    steps:
+      - name: Checkout slime-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout slime-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Dockerfile.ppu presence
+        id: has_dockerfile
+        run: |
+          if test -f docker/Dockerfile.ppu; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "${{ inputs.image }}" ]; then
+              echo "Zhenwu 810E UT skipped: docker/Dockerfile.ppu is absent; no tests were run for ${{ matrix.id }}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Use manual image override
+        id: manual_image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.image != '' }}
+        run: echo "image=${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.manual_image.outputs.image == '' }}
+        id: image
+        timeout-minutes: 240
+        uses: actions/github-script@v7
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const workflow = { ...context.repo, workflow_id: 'ppu-docker-build.yml', per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `ppu-image-publication-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, 'ppu-image-publication.json',
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              const deadline = Date.now() + 210 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; UT cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed('no compatible published image found; run Build Slime Image with publishing enabled');
+
+      - name: "Zhenwu 810E run test case"
+        if: ${{ steps.manual_image.outputs.image != '' || steps.image.outputs.image != '' }}
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: ${{ matrix.num_gpus }}
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ steps.manual_image.outputs.image || steps.image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 180
+          command: |
+            bash <<'PPU_SLIME_TEST'
+            set -uo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            git config --global --add safe.directory "${PWD}" || true
+            echo "=== environment self-check ==="
+            echo "hostname=$(hostname) node=${NODE_NAME:-unknown} case=${{ matrix.id }}"
+            python --version
+            (cd /tmp && python -c "import torch; print('torch', torch.__version__, torch.__file__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())") || true
+            ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
+            export CASE_ID="${{ matrix.id }}"
+            export TEST_FILE="${{ matrix.test_file }}"
+            export TEST_ARGS="${{ matrix.test_args }}"
+            export NUM_GPUS="${{ matrix.num_gpus }}"
+            export EXPECT="${{ matrix.expect }}"
+            export STRAW="${{ matrix.straw }}"
+            export SLIME_TEST_USE_DEEPEP="${{ matrix.use_deepep }}"
+            export SLIME_TEST_USE_FP8_ROLLOUT="${{ matrix.use_fp8_rollout }}"
+            export SLIME_TEST_ENABLE_EVAL="${{ matrix.enable_eval }}"
+            export SLIME_TEST_ENABLE_INFINITE_RUN="${{ (github.event_name == 'workflow_dispatch' && inputs.infinite_run) || 'false' }}"
+            export GITHUB_COMMIT_NAME="${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}"
+            echo "=== run slime PPU test case ==="
+            bash .github/scripts/ppu/run_test_cases.sh
+            rc=$?
+            echo "[ppu-slime-test] done (exit=$rc)"
+            exit $rc
+            PPU_SLIME_TEST
+
+  ppu-e2e-precision:
+    name: ppu-e2e-precision / ${{ matrix.id }}
+    needs: prepare
+    if: (github.event_name == 'workflow_dispatch') || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'run-ci-precision'))
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 630
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJson(needs.prepare.outputs.precision_matrix) }}
+
+    steps:
+      - name: Checkout slime-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout slime-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Dockerfile.ppu presence
+        id: has_dockerfile
+        run: |
+          if test -f docker/Dockerfile.ppu; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "${{ inputs.image }}" ]; then
+              echo "Zhenwu 810E UT skipped: docker/Dockerfile.ppu is absent; no tests were run for ${{ matrix.id }}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Use manual image override
+        id: manual_image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.image != '' }}
+        run: echo "image=${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.manual_image.outputs.image == '' }}
+        id: image
+        timeout-minutes: 240
+        uses: actions/github-script@v7
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const workflow = { ...context.repo, workflow_id: 'ppu-docker-build.yml', per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `ppu-image-publication-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, 'ppu-image-publication.json',
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              const deadline = Date.now() + 210 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; UT cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed('no compatible published image found; run Build Slime Image with publishing enabled');
+
+      - name: "Zhenwu 810E run test case"
+        if: ${{ steps.manual_image.outputs.image != '' || steps.image.outputs.image != '' }}
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: ${{ matrix.num_gpus }}
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ steps.manual_image.outputs.image || steps.image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 180
+          command: |
+            bash <<'PPU_SLIME_TEST'
+            set -uo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            git config --global --add safe.directory "${PWD}" || true
+            echo "=== environment self-check ==="
+            echo "hostname=$(hostname) node=${NODE_NAME:-unknown} case=${{ matrix.id }}"
+            python --version
+            (cd /tmp && python -c "import torch; print('torch', torch.__version__, torch.__file__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())") || true
+            ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
+            export CASE_ID="${{ matrix.id }}"
+            export TEST_FILE="${{ matrix.test_file }}"
+            export TEST_ARGS="${{ matrix.test_args }}"
+            export NUM_GPUS="${{ matrix.num_gpus }}"
+            export EXPECT="${{ matrix.expect }}"
+            export STRAW="${{ matrix.straw }}"
+            export SLIME_TEST_USE_DEEPEP="${{ matrix.use_deepep }}"
+            export SLIME_TEST_USE_FP8_ROLLOUT="${{ matrix.use_fp8_rollout }}"
+            export SLIME_TEST_ENABLE_EVAL="${{ matrix.enable_eval }}"
+            export SLIME_TEST_ENABLE_INFINITE_RUN="${{ (github.event_name == 'workflow_dispatch' && inputs.infinite_run) || 'false' }}"
+            export GITHUB_COMMIT_NAME="${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}"
+            echo "=== run slime PPU test case ==="
+            bash .github/scripts/ppu/run_test_cases.sh
+            rc=$?
+            echo "[ppu-slime-test] done (exit=$rc)"
+            exit $rc
+            PPU_SLIME_TEST
+
+  ppu-e2e-ckpt:
+    name: ppu-e2e-ckpt / ${{ matrix.id }}
+    needs: prepare
+    if: (github.event_name == 'workflow_dispatch') || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'run-ci-ckpt'))
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 630
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJson(needs.prepare.outputs.ckpt_matrix) }}
+
+    steps:
+      - name: Checkout slime-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout slime-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Dockerfile.ppu presence
+        id: has_dockerfile
+        run: |
+          if test -f docker/Dockerfile.ppu; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "${{ inputs.image }}" ]; then
+              echo "Zhenwu 810E UT skipped: docker/Dockerfile.ppu is absent; no tests were run for ${{ matrix.id }}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Use manual image override
+        id: manual_image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.image != '' }}
+        run: echo "image=${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.manual_image.outputs.image == '' }}
+        id: image
+        timeout-minutes: 240
+        uses: actions/github-script@v7
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const workflow = { ...context.repo, workflow_id: 'ppu-docker-build.yml', per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `ppu-image-publication-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, 'ppu-image-publication.json',
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              const deadline = Date.now() + 210 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; UT cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed('no compatible published image found; run Build Slime Image with publishing enabled');
+
+      - name: "Zhenwu 810E run test case"
+        if: ${{ steps.manual_image.outputs.image != '' || steps.image.outputs.image != '' }}
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: ${{ matrix.num_gpus }}
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ steps.manual_image.outputs.image || steps.image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 180
+          command: |
+            bash <<'PPU_SLIME_TEST'
+            set -uo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            git config --global --add safe.directory "${PWD}" || true
+            echo "=== environment self-check ==="
+            echo "hostname=$(hostname) node=${NODE_NAME:-unknown} case=${{ matrix.id }}"
+            python --version
+            (cd /tmp && python -c "import torch; print('torch', torch.__version__, torch.__file__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())") || true
+            ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
+            export CASE_ID="${{ matrix.id }}"
+            export TEST_FILE="${{ matrix.test_file }}"
+            export TEST_ARGS="${{ matrix.test_args }}"
+            export NUM_GPUS="${{ matrix.num_gpus }}"
+            export EXPECT="${{ matrix.expect }}"
+            export STRAW="${{ matrix.straw }}"
+            export SLIME_TEST_USE_DEEPEP="${{ matrix.use_deepep }}"
+            export SLIME_TEST_USE_FP8_ROLLOUT="${{ matrix.use_fp8_rollout }}"
+            export SLIME_TEST_ENABLE_EVAL="${{ matrix.enable_eval }}"
+            export SLIME_TEST_ENABLE_INFINITE_RUN="${{ (github.event_name == 'workflow_dispatch' && inputs.infinite_run) || 'false' }}"
+            export GITHUB_COMMIT_NAME="${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}"
+            echo "=== run slime PPU test case ==="
+            bash .github/scripts/ppu/run_test_cases.sh
+            rc=$?
+            echo "[ppu-slime-test] done (exit=$rc)"
+            exit $rc
+            PPU_SLIME_TEST
