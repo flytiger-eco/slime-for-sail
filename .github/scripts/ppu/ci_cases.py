@@ -130,11 +130,7 @@ def select_cases(items: list[dict], job: str) -> list[dict]:
         # Only the always-run native CPU jobs are safe on the hosted runner.
         # Zero-GPU cases owned by label-gated e2e groups need the test image
         # (sglang/megatron deps) and run inside their GPU group matrix.
-        return [
-            x
-            for x in items
-            if x["num_gpus"] == 0 and set(x["jobs"]) <= set(HOSTED_CPU_JOBS)
-        ]
+        return [x for x in items if x["num_gpus"] == 0 and set(x["jobs"]) <= set(HOSTED_CPU_JOBS)]
     if job in GPU_GROUPS:
         # Membership in `jobs` mirrors the native label behavior: a case that
         # appears under several native jobs (e.g. ckpt cases inside megatron)

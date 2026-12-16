@@ -15,9 +15,7 @@ from pathlib import Path
 DEFAULT_KNOWN = Path(__file__).resolve().with_name("known_failures.txt")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 VALID_CATEGORIES = {"known1", "known2", "border"}
-KNOWN1_METRIC_ASSERT = re.compile(
-    r'assert\s+log_dict\["train/(?:kl_loss|ppo_kl)"\]\s*<\s*1e-8'
-)
+KNOWN1_METRIC_ASSERT = re.compile(r'assert\s+log_dict\["train/(?:kl_loss|ppo_kl)"\]\s*<\s*1e-8')
 KNOWN1_OPD_ASSERT = re.compile(
     r'assert\s+abs\(reduced_log_dict\["rollout/log_probs"\]\s*-\s*'
     r'reduced_log_dict\["rollout/ref_log_probs"\]\)\s*<\s*1e-8'
@@ -47,12 +45,7 @@ def parse_pytest_summary(log: str) -> tuple[bool, int, int, int]:
     found = False
     for line in log.splitlines()[-60:]:
         line = strip_ansi(line)
-        if not (
-            "passed" in line
-            or "failed" in line
-            or "error" in line
-            or "skipped" in line
-        ):
+        if not ("passed" in line or "failed" in line or "error" in line or "skipped" in line):
             continue
         if " in " not in line:
             continue
@@ -80,9 +73,7 @@ def classify_failure(test_file: str, log: str) -> str:
     if "SYSTEM_ERROR" in tail and "nixl" in tail.lower():
         return "KNOWN-2"
     # Known-1: precision gate assertion (1e-8 tolerance / PPU FA known issue).
-    if "AssertionError" in tail and (
-        KNOWN1_METRIC_ASSERT.search(tail) or KNOWN1_OPD_ASSERT.search(tail)
-    ):
+    if "AssertionError" in tail and (KNOWN1_METRIC_ASSERT.search(tail) or KNOWN1_OPD_ASSERT.search(tail)):
         return "KNOWN-1"
     return "NEW"
 
@@ -105,8 +96,7 @@ def load_known_failures(path: Path) -> dict[str, str]:
             raise SystemExit(f"{path}:{lineno}: unknown category {category!r}")
         if test_file in known and known[test_file] != category:
             raise SystemExit(
-                f"{path}:{lineno}: conflicting categories for {test_file}: "
-                f"{known[test_file]} vs {category}"
+                f"{path}:{lineno}: conflicting categories for {test_file}: " f"{known[test_file]} vs {category}"
             )
         known[test_file] = category
     return known
@@ -137,9 +127,7 @@ def main() -> int:
         expect = load_known_failures(ns.known_failures).get(test_key, "pass")
 
     found, passed, failed, skipped = parse_pytest_summary(log)
-    pytest_info = (
-        f"pytest_found={int(found)} passed={passed} failed={failed} skipped={skipped}"
-    )
+    pytest_info = f"pytest_found={int(found)} passed={passed} failed={failed} skipped={skipped}"
     signature = ""
 
     if ns.cpu:
@@ -181,8 +169,7 @@ def main() -> int:
             emit_annotation(
                 "error",
                 "PPU test skipped",
-                f"{basename} exited 0 but pytest reported {skipped} skipped test(s); "
-                "required test did not execute",
+                f"{basename} exited 0 but pytest reported {skipped} skipped test(s); " "required test did not execute",
             )
             return 1
         if found and passed == 0:
