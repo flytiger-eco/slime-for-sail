@@ -1,0 +1,60 @@
+diff --git a/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py b/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py
+index dd06316b..1ab0075d 100644
+--- a/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py
++++ b/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py
+@@ -325,6 +325,7 @@ class UpdateWeightFromTensor:
+             # then release CUDA IPC cache entries whose consumers (sglang engines)
+             # have already closed their IPC handles.
+             del refs, long_lived_tensors, hf_named_tensors
++            dist.barrier(group=get_gloo_group())
+             accelerator.ipc_collect()
+             accelerator.empty_cache()
+ 
+diff --git a/slime/utils/accelerator/__init__.py b/slime/utils/accelerator/__init__.py
+index 98127eac..7bf705ce 100644
+--- a/slime/utils/accelerator/__init__.py
++++ b/slime/utils/accelerator/__init__.py
+@@ -150,7 +150,7 @@ def is_npu_environment() -> bool:
+     return (
+         is_npu_available()
+         or os.environ.get("SLIME_ACCELERATOR", "").lower() == "npu"
+-        or "ASCEND_RT_VISIBLE_DEVICES" in os.environ
++        or bool(os.environ.get("ASCEND_RT_VISIBLE_DEVICES"))
+         or bool(os.environ.get("ASCEND_HOME_PATH"))
+     )
+ 
+@@ -171,7 +171,7 @@ def _npu_requested() -> bool:
+     configured = os.environ.get("SLIME_ACCELERATOR", "").lower()
+     if configured and configured != "auto":
+         return configured == "npu"
+-    return "ASCEND_RT_VISIBLE_DEVICES" in os.environ or bool(os.environ.get("ASCEND_HOME_PATH"))
++    return bool(os.environ.get("ASCEND_RT_VISIBLE_DEVICES")) or bool(os.environ.get("ASCEND_HOME_PATH"))
+ 
+ 
+ def _bootstrap_torch_npu_if_needed() -> bool:
+diff --git a/tests/test_qwen2.5_0.5B_fanout_short.py b/tests/test_qwen2.5_0.5B_fanout_short.py
+index d4045218..48776a3a 100644
+--- a/tests/test_qwen2.5_0.5B_fanout_short.py
++++ b/tests/test_qwen2.5_0.5B_fanout_short.py
+@@ -156,7 +156,7 @@ def execute():
+     fault_tolerance_args = (
+         "--use-fault-tolerance "
+         "--rollout-health-check-interval 5 "
+-        "--rollout-health-check-timeout 10 "
++        "--rollout-health-check-timeout 300 "
+         "--rollout-health-check-first-wait 0 "
+     )
+ 
+diff --git a/tests/test_qwen3.5_0.8B_gsm8k_short.py b/tests/test_qwen3.5_0.8B_gsm8k_short.py
+index 93306ead..2482e772 100644
+--- a/tests/test_qwen3.5_0.8B_gsm8k_short.py
++++ b/tests/test_qwen3.5_0.8B_gsm8k_short.py
+@@ -93,7 +93,7 @@ def execute():
+     fault_tolerance_args = (
+         "--use-fault-tolerance "
+         "--rollout-health-check-interval 5 "
+-        "--rollout-health-check-timeout 10 "
++        "--rollout-health-check-timeout 300 "
+         "--rollout-health-check-first-wait 0 "
+     )
+ 

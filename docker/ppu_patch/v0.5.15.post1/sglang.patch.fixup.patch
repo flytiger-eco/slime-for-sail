@@ -1,0 +1,103 @@
+--- a/sglang.patch
++++ b/sglang.patch
+@@ -378,7 +378,7 @@
+  from abc import ABC, abstractmethod
+  from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+  
+-@@ -168,6 +169,15 @@ def _uses_dsa_attention_backend(forward_batch: ForwardBatch) -> bool:
++@@ -174,6 +174,15 @@ def _uses_dsa_attention_backend(forward_batch: ForwardBatch) -> bool:
+      return backend_name in ("dsa", "nsa")
+  
+  
+@@ -391,9 +391,9 @@
+ +    return weights
+ +
+ +
+- if _is_cuda:
+-     from sglang.jit_kernel.dsv4 import fused_q_indexer_rope_first_quant
+-     from sglang.jit_kernel.dsv32 import (
++ if is_ppu():
++     print("<SAIL>: skipping dsa indexer optimization, fallback to original path")
++     SKIP_OPT_PATH = True
+ @@ -223,6 +233,7 @@ if _is_cuda:
+      ) -> torch.Tensor:
+          out = torch.mm(x, weight.t(), out_dtype=torch.float32)
+@@ -443,7 +443,7 @@
+          return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+  
+      @torch.compile(dynamic=True)
+-@@ -539,6 +561,12 @@ class Indexer(MultiPlatformOp):
++@@ -679,6 +679,12 @@ class Indexer(MultiPlatformOp):
+              return max_kv_len <= self.index_topk
+          return False
+  
+@@ -453,9 +453,9 @@
+ +            query = query.repeat_interleave(32 // query.shape[1], dim=1)
+ +        return query
+ +
+-     def _get_q_k_bf16(
++     def _get_mqa_logits_dispatch(
+          self,
+-         q_lora: torch.Tensor,
++         q,
+ @@ -1770,6 +1798,7 @@ class Indexer(MultiPlatformOp):
+              query, key, weights_raw = self._get_q_k_bf16(
+                  q_lora, x, positions, enable_dual_stream, forward_batch=forward_batch
+@@ -464,14 +464,14 @@
+              q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+              with torch.cuda.stream(self.alt_stream):
+                  self._store_index_k_cache(
+-@@ -1787,6 +1816,7 @@ class Indexer(MultiPlatformOp):
++@@ -2268,6 +2268,7 @@ class Indexer(MultiPlatformOp):
+              query, key, weights_raw = self._get_q_k_bf16(
+                  q_lora, x, positions, enable_dual_stream, forward_batch=forward_batch
+              )
+ +            query = self._maybe_repeat_query_heads(query)
+  
+-             if enable_dual_stream:
+-                 current_stream = torch.cuda.current_stream()
++             if self.use_fp4:
++                 # MXFP4 path: Q goes through downcast_to_mxfp4_indexer producing
+ diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+ index 0495e951ff746e44dbeebe844615418589d796fc..07b75b5c8c76f36f9ec7382364cfb84e577bc2cd 100644
+ --- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -885,7 +885,7 @@
+ index 87e2638c1bc4a1afb6cbef92bdef2fa4ad1f3b77..25f2539857a083347f84993b8361519a08ed6fb5 100644
+ --- a/python/sglang/srt/mem_cache/memory_pool.py
+ +++ b/python/sglang/srt/mem_cache/memory_pool.py
+-@@ -3065,9 +3065,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
++@@ -3082,9 +3082,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
+          else:
+              assert self.page_size == 64
+          with (
+@@ -899,8 +899,8 @@
+ +            ),
+ +            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+          ):
+-             self.index_k_with_scale_buffer = [
+-                 torch.zeros(
++             num_pages = (index_buf_size + page_size + 1) // self.page_size
++             if self.use_fp4_indexer:
+ diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+ index 6ebf09939ce2d92260716167fe0f7ed0cdb712cc..0a0555a28b63088442545633eeb37ce8debb1c2c 100644
+ --- a/python/sglang/srt/mem_cache/radix_cache.py
+@@ -950,15 +950,15 @@
+  
+          self._weight_checker = WeightChecker(model_runner=self)
+  
+-@@ -1842,7 +1846,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
++@@ -1959,7 +1959,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
+          weight_name_filter: Optional[Callable[[str], bool]] = None,
+          recapture_cuda_graph: bool = False,
+      ) -> tuple[bool, str]:
+ -        """Update engine weights in-place from the disk."""
+ +        """Update engine weights in-place from disk."""
+-         logger.info(
+-             f"Update engine weights online from disk begin. "
+-             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id, empty_cache=False):.2f} GB"
++         if self.server_args.enable_eplb_async:
++             raise RuntimeError(
++                 "update_weights_from_disk is incompatible with --enable-eplb-async."
+ @@ -3058,6 +3062,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
+          output.expert_distribution_metrics = recorder_outputs.get("metrics")
+  

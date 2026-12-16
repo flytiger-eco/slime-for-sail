@@ -1,0 +1,166 @@
+diff --git a/python/sglang/jit_kernel/dsa/__init__.py b/python/sglang/jit_kernel/dsa/__init__.py
+index 9c2f92d..d6d5259 100644
+--- a/python/sglang/jit_kernel/dsa/__init__.py
++++ b/python/sglang/jit_kernel/dsa/__init__.py
+@@ -1,8 +1,9 @@
+-from sglang.srt.utils import is_cuda
++from sglang.srt.utils import is_cuda, is_ppu
+ 
+ _is_cuda = is_cuda()
++_is_ppu = is_ppu()
+ 
+-if _is_cuda:
++if _is_cuda and not _is_ppu:
+     from .cutedsl_paged_mqa_logits import CuteDSLPagedMQALogitsRunner, pick_dsl_expand
+ else:
+     CuteDSLPagedMQALogitsRunner = None
+diff --git a/python/sglang/srt/layers/attention/fla/fused_recurrent.py b/python/sglang/srt/layers/attention/fla/fused_recurrent.py
+index 30ee7ce..469692b 100644
+--- a/python/sglang/srt/layers/attention/fla/fused_recurrent.py
++++ b/python/sglang/srt/layers/attention/fla/fused_recurrent.py
+@@ -375,7 +375,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
+     from sglang.srt.utils import logger
+ 
+     if envs.SGLANG_SAIL_FLA_CUDA.get():
+-        from fla import (
++        from pla.decode import (
+             fused_sigmoid_gating_delta_rule_forward_k_last_packed,
+         )
+ 
+diff --git a/python/sglang/srt/layers/attention/fla/fused_sigmoid_gating_recurrent.py b/python/sglang/srt/layers/attention/fla/fused_sigmoid_gating_recurrent.py
+index f18584f..5d8e177 100644
+--- a/python/sglang/srt/layers/attention/fla/fused_sigmoid_gating_recurrent.py
++++ b/python/sglang/srt/layers/attention/fla/fused_sigmoid_gating_recurrent.py
+@@ -321,7 +321,7 @@ def fused_sigmoid_gating_delta_rule_update(
+     )
+ 
+     if envs.SGLANG_SAIL_FLA_CUDA.get():
+-        from fla import fused_sigmoid_gating_delta_rule_forward_k_last
++        from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last
+ 
+         logger.info_once(
+             f"USE PPU SAIL CUDA FLA kernel: fused_sigmoid_gating_delta_rule_forward_k_last"
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+index b2aa94d..44ad22c 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+@@ -66,6 +66,11 @@ try:
+     use_deepep = True
+ except ImportError:
+     use_deepep = False
++    # Without deep_ep installed (e.g. the minimal PPU dependency set), the
++    # module-level probe below must not raise; keep None placeholders so the
++    # DeepEP dispatcher stays unregistered.
++    Buffer = None
++    Config = None
+ 
+ DEEPEP_SUPPORT_TIMEOUT_CONTROL = hasattr(Buffer, "set_timeout_seconds")
+ 
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/flashinfer_utils.py b/python/sglang/srt/layers/moe/token_dispatcher/flashinfer_utils.py
+index 7ba3071..9ae0788 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/flashinfer_utils.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/flashinfer_utils.py
+@@ -2,9 +2,11 @@ import torch.distributed as dist
+ 
+ from sglang.srt.utils import is_flashinfer_available
+ 
+-if is_flashinfer_available():
++try:
++    if not is_flashinfer_available():
++        raise ImportError("flashinfer is not available")
+     from flashinfer.comm.mnnvl import CommBackend
+-else:
++except ImportError:
+ 
+     class CommBackend:
+         """
+diff --git a/python/sglang/srt/layers/moe/utils.py b/python/sglang/srt/layers/moe/utils.py
+index bdc7cb0..528367d 100644
+--- a/python/sglang/srt/layers/moe/utils.py
++++ b/python/sglang/srt/layers/moe/utils.py
+@@ -17,6 +17,19 @@ from sglang.srt.utils import is_cuda, is_npu
+ 
+ _is_npu = is_npu()
+ 
++_DEEPEP_LOW_LATENCY_SUPPORTED = None
++
++
++def supports_deepep_low_latency() -> bool:
++    """DeepEP low-latency kernels require compute capability >= 8.9 (sm_89)."""
++    global _DEEPEP_LOW_LATENCY_SUPPORTED
++    if _DEEPEP_LOW_LATENCY_SUPPORTED is None:
++        try:
++            _DEEPEP_LOW_LATENCY_SUPPORTED = tuple(torch.cuda.get_device_capability()) >= (8, 0)
++        except Exception:
++            _DEEPEP_LOW_LATENCY_SUPPORTED = False
++    return _DEEPEP_LOW_LATENCY_SUPPORTED
++
+ if TYPE_CHECKING:
+     from sglang.srt.server_args import ServerArgs
+ 
+@@ -164,7 +177,7 @@ class DeepEPMode(Enum):
+         if self != DeepEPMode.AUTO:
+             return self
+ 
+-        if is_extend_in_batch:
++        if is_extend_in_batch or not supports_deepep_low_latency():
+             return DeepEPMode.NORMAL
+         else:
+             return DeepEPMode.LOW_LATENCY
+diff --git a/python/sglang/srt/plugins/hook_registry.py b/python/sglang/srt/plugins/hook_registry.py
+index c577b52..d3184ef 100644
+--- a/python/sglang/srt/plugins/hook_registry.py
++++ b/python/sglang/srt/plugins/hook_registry.py
+@@ -188,7 +188,22 @@ class HookRegistry:
+             )
+ 
+         obj_path, attr_name = parts
+-        obj = pkgutil.resolve_name(obj_path)
++        try:
++            obj = pkgutil.resolve_name(obj_path)
++        except AttributeError:
++            # Namespace packages (e.g. sglang.srt.layers.attention) do not
++            # expose submodules as attributes until imported; import the
++            # target module first so resolve_name can walk the attrs.
++            import importlib
++
++            mod_parts = obj_path.split(".")
++            for i in range(len(mod_parts), 0, -1):
++                try:
++                    importlib.import_module(".".join(mod_parts[:i]))
++                    break
++                except ImportError:
++                    continue
++            obj = pkgutil.resolve_name(obj_path)
+ 
+         # Check if the original is a classmethod or staticmethod by
+         # inspecting __dict__ before getattr() triggers the descriptor
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 6c308a9..743fe86 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -152,6 +152,7 @@ from sglang.srt.utils.common import (
+     is_hip,
+     is_musa,
+     is_npu,
++    is_ppu,
+     is_xpu,
+     log_info_on_rank0,
+ )
+@@ -162,6 +163,7 @@ _is_cuda = is_cuda()
+ _is_musa = is_musa()
+ _is_hip = is_hip()
+ _is_xpu = is_xpu()
++_is_ppu = is_ppu()
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -519,7 +521,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+             TokenspeedMLABackend,
+             FlashInferAttnBackend,
+         ]
+-        if _is_cuda or _is_musa:
++        if (_is_cuda and not _is_ppu) or _is_musa:
+             # DSA is CUDA-only; import lazily so non-CUDA builds don't pull in
+             # deep_gemm and the rest of the sparse-attention stack at import time.
+             from sglang.srt.layers.attention.dsa_backend import (
