@@ -144,7 +144,8 @@ if [ -n "${PATCH_FILE}" ] && [ -f "${PATCH_FILE}" ]; then
     git apply "${PATCH_FILE}" && log "applied ${PATCH_FILE} to checkout"
     USE_CHECKOUT=1
   else
-    log "WARN: cannot apply ${PATCH_FILE}; using image-installed slime"
+    log "ERROR: cannot apply ${PATCH_FILE}; refusing to fall back to image-installed slime"
+    exit 2
   fi
 else
   log "no docker/ppu_patch/*/slime.patch in checkout; using image-installed slime"
@@ -170,9 +171,7 @@ export SLIME_TEST_USE_FP8_ROLLOUT="${SLIME_TEST_USE_FP8_ROLLOUT:-0}"
 export SLIME_TEST_ENABLE_EVAL="${SLIME_TEST_ENABLE_EVAL:-1}"
 export SGLANG_HOST_IP="${SGLANG_HOST_IP:-127.0.0.1}"
 export DEEPEP_DISABLE_NETWORK="${DEEPEP_DISABLE_NETWORK:-1}"
-export RAY_TMPDIR="/tmp/ppu-ray-${CASE_ID}-$$"
-rm -rf "${RAY_TMPDIR}"
-mkdir -p "${RAY_TMPDIR}"
+export RAY_TMPDIR="$(mktemp -d /tmp/ppu-ray-XXXXXX)"
 
 case " ${TEST_ARGS} " in
   *" --pd "*) export MC_FORCE_TCP="${MC_FORCE_TCP:-1}" ;;
@@ -205,11 +204,7 @@ else
 fi
 
 log "python sys.path import check:"
-if [ "${USE_CHECKOUT}" = "1" ]; then
-  python -c "import slime, sys; print('slime', slime.__file__)" || true
-else
-  python -c "import slime, sys; print('slime', slime.__file__)" || true
-fi
+python -c "import slime, sys; print('slime', slime.__file__)" || true
 log "env: MC_FORCE_TCP=${MC_FORCE_TCP:-0} DEEPEP_DISABLE_NETWORK=${DEEPEP_DISABLE_NETWORK} SGLANG_HOST_IP=${SGLANG_HOST_IP} RAY_TMPDIR=${RAY_TMPDIR}"
 
 # ---------------------------------------------------------------------------

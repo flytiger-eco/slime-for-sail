@@ -10,6 +10,10 @@ Dedup keys:
   CPU (num_gpus == 0): test_file
   GPU (num_gpus > 0) : (test_file, test_args, use_deepep, use_fp8_rollout,
                         enable_eval)
+
+`--job cpu` only selects cases from the always-run native CPU jobs
+(cpu-unittest, agent-test). Zero-GPU cases owned by label-gated e2e groups
+are kept in those groups' matrices and run inside the test image.
 """
 from __future__ import annotations
 
@@ -18,6 +22,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+from classify_result import load_known_failures, normalize_test_key
 
 DEFAULT_WORKFLOW = Path(__file__).resolve().parents[2] / "workflows" / "pr-test.yml"
 DEFAULT_KNOWN = Path(__file__).resolve().with_name("known_failures.txt")
@@ -28,6 +34,7 @@ GPU_GROUPS = (
     "e2e-test-precision",
     "e2e-test-ckpt",
 )
+HOSTED_CPU_JOBS = ("cpu-unittest", "agent-test")
 
 # Phase-2 set (large models / special configs), 10 cases, kept in sync with
 # ppu-ut-20261215/scripts/gen_inventory.py for inventory comparison.
@@ -44,36 +51,10 @@ PHASE2 = {
     ("test_glm52_layerwise_zero_e2e.py", ""),
 }
 
-VALID_CATEGORIES = {"known1", "known2", "border"}
-
 
 def slug(args: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "_", args).strip("_")
     return s or "default"
-
-
-def load_known_failures(path: Path) -> dict[str, str]:
-    known: dict[str, str] = {}
-    if not path.is_file():
-        return known
-    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 2:
-            parts = line.split()
-        if len(parts) < 2:
-            raise SystemExit(f"{path}:{lineno}: malformed known_failures line: {raw!r}")
-        test_file, category = parts[0], parts[1]
-        if category not in VALID_CATEGORIES:
-            raise SystemExit(f"{path}:{lineno}: unknown category {category!r}")
-        if test_file in known and known[test_file] != category:
-            raise SystemExit(
-                f"{path}:{lineno}: conflicting categories for {test_file}: " f"{known[test_file]} vs {category}"
-            )
-        known[test_file] = category
-    return known
 
 
 def parse_workflow_cases(workflow: Path, known: dict[str, str]) -> list[dict]:
@@ -134,7 +115,7 @@ def parse_workflow_cases(workflow: Path, known: dict[str, str]) -> list[dict]:
     items = list(cpu.values()) + sorted(gpu.values(), key=lambda x: x["id"])
     seen_ids: set[str] = set()
     for it in items:
-        expect = known.get(it["test_file"], "pass")
+        expect = known.get(normalize_test_key(it["test_file"]), "pass")
         it["expect"] = expect
         if it["id"] in seen_ids:
             raise SystemExit(f"duplicate case id derived from workflow: {it['id']}")
@@ -146,12 +127,20 @@ def select_cases(items: list[dict], job: str) -> list[dict]:
     if job == "all":
         return list(items)
     if job == "cpu":
-        return [x for x in items if x["num_gpus"] == 0]
+        # Only the always-run native CPU jobs are safe on the hosted runner.
+        # Zero-GPU cases owned by label-gated e2e groups need the test image
+        # (sglang/megatron deps) and run inside their GPU group matrix.
+        return [
+            x
+            for x in items
+            if x["num_gpus"] == 0 and set(x["jobs"]) <= set(HOSTED_CPU_JOBS)
+        ]
     if job in GPU_GROUPS:
         # Membership in `jobs` mirrors the native label behavior: a case that
         # appears under several native jobs (e.g. ckpt cases inside megatron)
         # runs for each matching group label, just as in the native workflow.
-        sel = [x for x in items if x["num_gpus"] > 0 and job in x["jobs"]]
+        # Zero-GPU cases in these groups run inside the test image too.
+        sel = [x for x in items if job in x["jobs"]]
         return sorted(sel, key=lambda x: x["id"])
     raise SystemExit(f"unknown job {job!r}; expected cpu, all, or one of {', '.join(GPU_GROUPS)}")
 
@@ -189,11 +178,13 @@ def summarize(items: list[dict]) -> int:
 
     cpu = [x for x in items if x["num_gpus"] == 0]
     gpu = [x for x in items if x["num_gpus"] > 0]
+    hosted_cpu = select_cases(items, "cpu")
     print(f"total={len(items)} cpu={len(cpu)} gpu={len(gpu)}")
+    print(f"hosted_cpu={len(hosted_cpu)} image_cpu={len(cpu) - len(hosted_cpu)}")
     print("by first-seen job:", dict(Counter(x["job"] for x in items)))
     print("expect:", dict(Counter(x["expect"] for x in items)))
     for group in GPU_GROUPS:
-        print(f"gpu group {group}: {sum(1 for x in gpu if group in x['jobs'])}")
+        print(f"gpu group {group}: {len(select_cases(items, group))}")
     return 0
 
 

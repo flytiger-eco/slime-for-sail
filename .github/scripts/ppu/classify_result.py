@@ -14,10 +14,27 @@ from pathlib import Path
 
 DEFAULT_KNOWN = Path(__file__).resolve().with_name("known_failures.txt")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+VALID_CATEGORIES = {"known1", "known2", "border"}
+KNOWN1_METRIC_ASSERT = re.compile(
+    r'assert\s+log_dict\["train/(?:kl_loss|ppo_kl)"\]\s*<\s*1e-8'
+)
+KNOWN1_OPD_ASSERT = re.compile(
+    r'assert\s+abs\(reduced_log_dict\["rollout/log_probs"\]\s*-\s*'
+    r'reduced_log_dict\["rollout/ref_log_probs"\]\)\s*<\s*1e-8'
+)
 
 
 def strip_ansi(s: str) -> str:
     return ANSI.sub("", s)
+
+
+def normalize_test_key(test_file: str) -> str:
+    key = test_file.replace("\\", "/").strip()
+    while key.startswith("./"):
+        key = key[2:]
+    if key.startswith("tests/"):
+        key = key[len("tests/") :]
+    return key
 
 
 def recent_text(log: str, max_lines: int = 600) -> str:
@@ -25,37 +42,47 @@ def recent_text(log: str, max_lines: int = 600) -> str:
     return "\n".join(lines[-max_lines:])
 
 
-def parse_pytest_summary(log: str) -> tuple[bool, int, int]:
-    passed = failed = 0
+def parse_pytest_summary(log: str) -> tuple[bool, int, int, int]:
+    passed = failed = skipped = 0
     found = False
     for line in log.splitlines()[-60:]:
         line = strip_ansi(line)
-        if "passed" in line or "failed" in line or "error" in line:
-            m = re.search(r"(\d+) passed", line)
-            if m and " in " in line:
-                found = True
-                passed = int(m.group(1))
-                mf = re.search(r"(\d+) (?:failed|error|errors)", line)
-                failed = int(mf.group(1)) if mf else 0
-    return found, passed, failed
+        if not (
+            "passed" in line
+            or "failed" in line
+            or "error" in line
+            or "skipped" in line
+        ):
+            continue
+        if " in " not in line:
+            continue
+        mp = re.search(r"(\d+) passed", line)
+        mf = re.search(r"(\d+) (?:failed|error|errors)", line)
+        ms = re.search(r"(\d+) skipped", line)
+        if mp or mf or ms:
+            found = True
+            passed = int(mp.group(1)) if mp else 0
+            failed = int(mf.group(1)) if mf else 0
+            skipped = int(ms.group(1)) if ms else 0
+    return found, passed, failed, skipped
 
 
 def classify_failure(test_file: str, log: str) -> str:
-    """Same rules as ppu-ut-20261215/scripts/run_ut.py."""
+    """Same rules as ppu-ut-20261215/scripts/run_ut.py, tightened to real signatures."""
     tail = recent_text(log, 600)
     # Known-2: nixl transport segfault through Ray's object-release callback.
-    if any(k in tail for k in ("free_actor_object_callback", "PyTraceBack_Here", "PyException_GetTraceback")):
+    if (
+        "free_actor_object_callback" in tail
+        and ("PyTraceBack_Here" in tail or "PyException_GetTraceback" in tail)
+        and "SYSTEM_ERROR" in tail
+    ):
         return "KNOWN-2"
     if "SYSTEM_ERROR" in tail and "nixl" in tail.lower():
         return "KNOWN-2"
-    if re.search(r"Segmentation fault|SIGSEGV", tail):
-        return "KNOWN-2"
     # Known-1: precision gate assertion (1e-8 tolerance / PPU FA known issue).
-    if "AssertionError" in tail and re.search(r"train/(ppo_kl|kl_loss)", tail):
-        return "KNOWN-1"
-    if "AssertionError" in tail and "rollout/log_probs" in tail and "1e-8" in tail:
-        return "KNOWN-1"
-    if "train_metric_utils.py" in tail and "log_rollout_data" in tail:
+    if "AssertionError" in tail and (
+        KNOWN1_METRIC_ASSERT.search(tail) or KNOWN1_OPD_ASSERT.search(tail)
+    ):
         return "KNOWN-1"
     return "NEW"
 
@@ -64,15 +91,24 @@ def load_known_failures(path: Path) -> dict[str, str]:
     known: dict[str, str] = {}
     if not path.is_file():
         return known
-    for raw in path.read_text().splitlines():
+    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
         if len(parts) < 2:
             parts = line.split()
-        if len(parts) >= 2:
-            known[parts[0]] = parts[1]
+        if len(parts) < 2:
+            raise SystemExit(f"{path}:{lineno}: malformed known_failures line: {raw!r}")
+        test_file, category = normalize_test_key(parts[0]), parts[1]
+        if category not in VALID_CATEGORIES:
+            raise SystemExit(f"{path}:{lineno}: unknown category {category!r}")
+        if test_file in known and known[test_file] != category:
+            raise SystemExit(
+                f"{path}:{lineno}: conflicting categories for {test_file}: "
+                f"{known[test_file]} vs {category}"
+            )
+        known[test_file] = category
     return known
 
 
@@ -93,14 +129,17 @@ def main() -> int:
     ns = ap.parse_args()
 
     basename = Path(ns.test_file).name
+    test_key = normalize_test_key(ns.test_file)
     log_path = Path(ns.log)
     log = log_path.read_text(errors="replace") if log_path.is_file() else ""
     expect = ns.expect
     if expect is None:
-        expect = load_known_failures(ns.known_failures).get(basename, "pass")
+        expect = load_known_failures(ns.known_failures).get(test_key, "pass")
 
-    found, passed, failed = parse_pytest_summary(log)
-    pytest_info = f"pytest_found={int(found)} passed={passed} failed={failed}"
+    found, passed, failed, skipped = parse_pytest_summary(log)
+    pytest_info = (
+        f"pytest_found={int(found)} passed={passed} failed={failed} skipped={skipped}"
+    )
     signature = ""
 
     if ns.cpu:
@@ -134,6 +173,29 @@ def main() -> int:
         return 1
 
     if ns.rc == 0:
+        if found and skipped > 0:
+            print(
+                f"[classify] test={basename} mode=gpu expect={expect} rc={ns.rc} "
+                f"status=FAIL-SKIPPED signature=- {pytest_info}"
+            )
+            emit_annotation(
+                "error",
+                "PPU test skipped",
+                f"{basename} exited 0 but pytest reported {skipped} skipped test(s); "
+                "required test did not execute",
+            )
+            return 1
+        if found and passed == 0:
+            print(
+                f"[classify] test={basename} mode=gpu expect={expect} rc={ns.rc} "
+                f"status=FAIL-NO-TESTS signature=- {pytest_info}"
+            )
+            emit_annotation(
+                "error",
+                "PPU test did not run",
+                f"{basename} exited 0 but pytest reported no passed tests",
+            )
+            return 1
         extra = " (known/border case passed: positive deviation)" if expect != "pass" else ""
         print(
             f"[classify] test={basename} mode=gpu expect={expect} rc={ns.rc} "

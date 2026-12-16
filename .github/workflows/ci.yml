@@ -32,7 +32,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m py_compile .github/scripts/ppu/ci_cases.py .github/scripts/ppu/classify_result.py
-          bash -n .github/scripts/ppu/run_cpu_cases.sh .github/scripts/ppu/run_test_cases.sh
+          for f in .github/scripts/ppu/run_cpu_cases.sh .github/scripts/ppu/run_test_cases.sh; do
+            bash -n "$f"
+          done
           python3 .github/scripts/ppu/ci_cases.py --summary
 
   ai-code-review:
@@ -71,7 +73,7 @@ jobs:
           pip install transformers wandb zstandard
 
       - name: Install straw for queue tests
-        run: python -m pip install --upgrade --no-deps --only-binary=straw-queue straw-queue
+        run: python -m pip install --upgrade --no-deps --only-binary=straw-queue "straw-queue==0.1.2"
 
       - name: Install slime
         run: cd "$GITHUB_WORKSPACE" && pip install -e . --no-deps
