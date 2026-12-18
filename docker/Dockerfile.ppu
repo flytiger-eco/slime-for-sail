@@ -25,7 +25,7 @@
 FROM pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.11.0-ubuntu24.04-cuda13.0-py312-20261110
 
 ARG PATCH_VERSION=v0.5.15.post1
-ARG SGLANG_BRANCH=archived/v0.5.15.post1
+ARG SGLANG_COMMIT=808375f03c023b6c38e7175a2f351c3617d79229
 ARG FLA_COMMIT=e992aa4ffc0f062d3b2c618553941a094383d7bf
 ARG MEGATRON_COMMIT=4b4acac9a1d28ea6829c8d4f566d75698a21249d
 ARG TMS_COMMIT=4d525cf378fdbfe7eb044909b8e66e112a508624
@@ -61,14 +61,18 @@ RUN cd /tmp/sgl-patches && \
       [ -e "$fix" ] || continue; \
       git apply --check "$fix" && git apply "$fix" || exit 1; \
     done
-RUN git clone --depth 1 --branch ${SGLANG_BRANCH} https://github.com/flytiger-eco/sglang-for-sail.git /root/sglang-for-sail && \
-    cd /root/sglang-for-sail && \
+RUN git init -q /root/sglang-for-sail && cd /root/sglang-for-sail && \
+    git remote add origin https://github.com/flytiger-eco/sglang-for-sail.git && \
+    git fetch -q --depth 1 origin ${SGLANG_COMMIT} && \
+    git checkout -q --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${SGLANG_COMMIT}" && \
     for p in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch; do \
       git apply --check /tmp/sgl-patches/$p && git apply /tmp/sgl-patches/$p || exit 1; \
       if git grep -n '^<<<<<<< ' -- .; then echo "$p conflicts" >&2; exit 1; fi; \
     done && \
     git apply --check /tmp/ppu-patches/sglang-ppu-extra.patch && \
     git apply /tmp/ppu-patches/sglang-ppu-extra.patch && \
+    if git grep -n '^<<<<<<< ' -- .; then echo "sglang-ppu-extra.patch conflicts" >&2; exit 1; fi && \
     pip install -e python --no-deps --no-build-isolation
 
 # PPU kernel wheels; the flytiger sdists resolve the torch2.11/ubuntu2404 build.
@@ -165,15 +169,17 @@ RUN pip install "numpy==1.26.4" "scipy==1.17.1" "kernels<0.15.0" \
     "pyarrow==25.0.1" "straw-queue==0.1.2" \
     -i $MIRROR
 
-# sgl-router fork wheel: fetched with wget and zip-checked (pip's fetch fails behind a TLS proxy).
+# sgl-router fork wheel: fetched with wget (pip's fetch fails behind a TLS proxy), with
+# TLS verification kept on and the release asset pinned by SHA-256 before installation.
 # SGL_ROUTER_URL is a mirror escape hatch for networks where GitHub releases are throttled;
-# the default is the upstream release URL.
+# the default is the upstream release URL (the mirror must serve the same pinned asset).
 ARG SGL_ROUTER_URL=https://github.com/zhuzilin/sgl-router/releases/download/v0.3.2-9daabcd
+ARG SGL_ROUTER_SHA256=c26d31b9decd4bef04c5c2bf72470e7660c2802b9599b885eb7c1dfbfbd9a4b5
 RUN cd /tmp && \
     RH=sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl && \
     URL=${SGL_ROUTER_URL} && \
-    wget --no-check-certificate -t 3 -T 300 "$URL/$RH" && \
-    python -c "import zipfile; z = zipfile.ZipFile('$RH'); assert z.testzip() is None" && \
+    wget -t 3 -T 300 "$URL/$RH" && \
+    echo "${SGL_ROUTER_SHA256}  $RH" | sha256sum -c - && \
     pip install --no-deps --force-reinstall "./$RH" && \
     rm -f "$RH" && \
     python -c "import sglang_router; assert 'slime' in sglang_router.__version__"
@@ -216,7 +222,7 @@ RUN git init -q /root/fla-src && cd /root/fla-src && \
     git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${FLA_COMMIT}" && \
     pip install . --no-deps --no-build-isolation --force-reinstall && \
-    pip install pla==1.0.0 -i $PIP_INDEX && \
+    pip install "pla==1.0.0" "numpy==1.26.4" -i $PIP_INDEX && \
     cd / && rm -rf /root/fla-src && \
     python3 -c "import torch; from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last, fused_sigmoid_gating_delta_rule_forward_k_last_packed; from fla.modules import FusedRMSNormGated, ShortConvolution; print('fla + pla kernels OK')"
 
