@@ -135,6 +135,9 @@ jobs:
           context: .
           file: docker/Dockerfile.ppu
           platforms: linux/amd64
+          # Hosted ubuntu-latest runners have 4 vCPU / 16 GB RAM; the Dockerfile's
+          # MAX_JOBS=64 default OOM-kills the runner midway through sgl-kernel compile.
+          build-args: MAX_JOBS=4
           load: ${{ steps.meta.outputs.push != 'true' }}
           push: ${{ steps.meta.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
