@@ -1,0 +1,20 @@
+# Known PPU failure baseline for the Zhenwu 810E GPU suites.
+# Format: <test_file>\t<category>\t<reason>
+# Categories:
+#   known1 - precision-gate assertion on PPU (1e-8 tolerance / FA known issue)
+#   known2 - nixl transport segfault through Ray's object-release callback
+#   border - boundary case; either pass or fail is accepted
+# Failures are only excused when the failure log matches the category's
+# signature (see classify_result.py). Timeouts are never excused. Cases not
+# listed here (including any new deviation) fail the job.
+test_qwen2.5_0.5B_opd_sglang.py	known1	precision gate assertion (train ppo_kl/kl_loss)
+test_qwen2.5_0.5B_sglang_config.py	known1	precision gate assertion (train ppo_kl/kl_loss)
+test_sglang_config_mixed_offload.py	known1	precision gate assertion (train ppo_kl/kl_loss)
+test_sglang_config_mixed_offload_ft.py	known1	precision gate assertion (train ppo_kl/kl_loss)
+test_qwen3_4B_ppo.py	known1	precision gate assertion (train ppo_kl/kl_loss)
+test_quick_start_glm4_9B.py	known1	precision gate assertion (train ppo_kl/kl_loss)
+test_qwen3_4B_streaming_partial_rollout.py	known1	precision gate assertion (log_rollout_data)
+test_qwen3_4B_external_pd.py	known1	precision gate assertion (rollout log_probs 1e-8)
+test_qwen3.5_0.8B_gsm8k_short.py	known2	nixl transport segfault (Ray object-release callback)
+test_qwen3_4B_ppo_disaggregate.py	known2	nixl transport segfault (Ray object-release callback)
+test_qwen2.5_0.5B_fanout_short.py	border	allowed pass/fail boundary on PPU
