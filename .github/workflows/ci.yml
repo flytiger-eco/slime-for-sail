@@ -1,0 +1,94 @@
+name: CI Pipeline
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Stage 1: 密钥扫描预检（组织级 reusable workflow）
+  precheck:
+    name: Pre-check
+    uses: flytiger-eco/.github/.github/workflows/user-precheck.yml@main
+
+  # Stage 2: 冒烟测试 与 AI 评审 并行
+  smoke-test:
+    name: Smoke Test
+    needs: precheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Run PPU CI smoke checks
+        run: |
+          set -euo pipefail
+          python3 -m py_compile .github/scripts/ppu/ci_cases.py .github/scripts/ppu/classify_result.py
+          for f in .github/scripts/ppu/run_cpu_cases.sh .github/scripts/ppu/run_test_cases.sh; do
+            bash -n "$f"
+          done
+          python3 .github/scripts/ppu/ci_cases.py --summary
+
+  ai-code-review:
+    name: AI Code Review (Copilot Gate)
+    needs: precheck
+    uses: flytiger-eco/.github/.github/workflows/ai-code-review.yml@main
+    secrets: inherit
+
+  # Stage 3: 人工审批门禁
+  human-review:
+    name: Human Review Gate
+    needs: [smoke-test, ai-code-review]
+    uses: flytiger-eco/.github/.github/workflows/human-review.yml@main
+    secrets: inherit
+
+  # Stage 4: 完整业务 CI
+  ci:
+    name: Full CI
+    needs: human-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pytest numpy packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors psutil
+          pip install transformers wandb zstandard
+
+      - name: Install straw for queue tests
+        run: python -m pip install --upgrade --no-deps --only-binary=straw-queue "straw-queue==0.1.2"
+
+      - name: Install slime
+        run: cd "$GITHUB_WORKSPACE" && pip install -e . --no-deps
+
+      - name: Execute PPU CPU cases
+        env:
+          GITHUB_COMMIT_NAME: ${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}
+          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+          SLIME_TEST_ENABLE_INFINITE_RUN: "false"
+        run: bash .github/scripts/ppu/run_cpu_cases.sh
+
+      - name: Upload CPU logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-cpu-logs-ci-${{ github.run_attempt }}
+          path: /tmp/ppu-cpu-logs
+          if-no-files-found: warn
