@@ -75,7 +75,7 @@ index 7ba3071..9ae0788 100644
      class CommBackend:
          """
 diff --git a/python/sglang/srt/layers/moe/utils.py b/python/sglang/srt/layers/moe/utils.py
-index bdc7cb0..528367d 100644
+index bdc7cb0..d600229 100644
 --- a/python/sglang/srt/layers/moe/utils.py
 +++ b/python/sglang/srt/layers/moe/utils.py
 @@ -17,6 +17,19 @@ from sglang.srt.utils import is_cuda, is_npu
@@ -98,7 +98,16 @@ index bdc7cb0..528367d 100644
  if TYPE_CHECKING:
      from sglang.srt.server_args import ServerArgs
  
-@@ -164,7 +177,7 @@ class DeepEPMode(Enum):
+@@ -158,13 +171,15 @@ class DeepEPMode(Enum):
+         return self in [DeepEPMode.NORMAL, DeepEPMode.AUTO]
+ 
+     def enable_low_latency(self) -> bool:
+-        return self in [DeepEPMode.LOW_LATENCY, DeepEPMode.AUTO]
++        return self == DeepEPMode.LOW_LATENCY or (
++            self == DeepEPMode.AUTO and supports_deepep_low_latency()
++        )
+ 
+     def resolve(self, is_extend_in_batch: bool) -> DeepEPMode:
          if self != DeepEPMode.AUTO:
              return self
  
@@ -164,3 +173,109 @@ index 6c308a9..743fe86 100644
              # DSA is CUDA-only; import lazily so non-CUDA builds don't pull in
              # deep_gemm and the rest of the sparse-attention stack at import time.
              from sglang.srt.layers.attention.dsa_backend import (
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 2ceed7e..c886eac 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -183,6 +183,15 @@ def _match_head_gate_q_scale(
+     return weights
+ 
+ 
++def _match_repeated_query_heads(weights: torch.Tensor) -> torch.Tensor:
++    # Mirrors _maybe_repeat_query_heads (query heads are padded to 32 when
++    # below 32); the no-q-scale (FP4) gate paths have no q_scale to infer it.
++    if weights.shape[1] < 32:
++        assert 32 % weights.shape[1] == 0
++        weights = weights.repeat_interleave(32 // weights.shape[1], dim=1)
++    return weights
++
++
+ if is_ppu():
+     print("<SAIL>: skipping dsa indexer optimization, fallback to original path")
+     SKIP_OPT_PATH = True
+@@ -208,7 +217,11 @@ if _is_cuda:
+         q_scale: torch.Tensor,
+     ) -> torch.Tensor:
+         return torch.empty(
+-            (weights_raw.shape[0], weights_raw.shape[1], q_scale.shape[-1]),
++            (
++                weights_raw.shape[0],
++                max(weights_raw.shape[1], q_scale.shape[1]),
++                q_scale.shape[-1],
++            ),
+             dtype=torch.float32,
+             device=weights_raw.device,
+         )
+@@ -223,6 +236,7 @@ if _is_cuda:
+         q_scale: torch.Tensor,
+     ) -> torch.Tensor:
+         weights = weights_raw * n_heads_inv_sqrt
++        weights = _match_head_gate_q_scale(weights, q_scale)
+         return weights.unsqueeze(-1) * q_scale * softmax_scale
+ 
+     def _scale_head_gate_no_q_scale_graph_fake_impl(
+@@ -231,7 +245,7 @@ if _is_cuda:
+         softmax_scale: float,
+     ) -> torch.Tensor:
+         return torch.empty(
+-            (weights_raw.shape[0], weights_raw.shape[1], 1),
++            (weights_raw.shape[0], max(weights_raw.shape[1], 32), 1),
+             dtype=torch.float32,
+             device=weights_raw.device,
+         )
+@@ -243,6 +257,7 @@ if _is_cuda:
+         softmax_scale: float,
+     ) -> torch.Tensor:
+         weights = weights_raw * n_heads_inv_sqrt
++        weights = _match_repeated_query_heads(weights)
+         return weights.unsqueeze(-1) * softmax_scale
+ 
+     def _logits_head_gate_graph_fake_impl(
+@@ -253,7 +268,7 @@ if _is_cuda:
+         q_scale: torch.Tensor,
+     ) -> torch.Tensor:
+         return torch.empty(
+-            (x.shape[0], weight.shape[0], q_scale.shape[-1]),
++            (x.shape[0], max(weight.shape[0], q_scale.shape[1]), q_scale.shape[-1]),
+             dtype=torch.float32,
+             device=x.device,
+         )
+@@ -281,7 +296,7 @@ if _is_cuda:
+         q_scale: torch.Tensor,
+     ) -> torch.Tensor:
+         return torch.empty(
+-            (x.shape[0], weight.shape[0], q_scale.shape[-1]),
++            (x.shape[0], max(weight.shape[0], 32), q_scale.shape[-1]),
+             dtype=torch.float32,
+             device=x.device,
+         )
+@@ -295,6 +310,7 @@ if _is_cuda:
+     ) -> torch.Tensor:
+         out = torch.mm(x, weight.t(), out_dtype=torch.float32)
+         weights = out * n_heads_inv_sqrt
++        weights = _match_repeated_query_heads(weights)
+         weights = weights.unsqueeze(-1) * softmax_scale
+         return weights
+ 
+@@ -654,6 +670,7 @@ class Indexer(MultiPlatformOp):
+         # we have to pin the cast explicitly.
+         weights = self._weights_proj_bf16_in_fp32_out(x)
+         weights = weights * self.n_heads**-0.5
++        weights = _match_repeated_query_heads(weights)
+         weights = weights.unsqueeze(-1) * self.softmax_scale
+         return weights.to(torch.float32)
+ 
+@@ -667,11 +684,13 @@ class Indexer(MultiPlatformOp):
+     @torch.compile(dynamic=True)
+     def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
+         weights = weights_raw * self.n_heads**-0.5
++        weights = _match_head_gate_q_scale(weights, q_scale)
+         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+ 
+     @torch.compile(dynamic=True)
+     def _scale_head_gates_no_q_scale(self, weights_raw: torch.Tensor):
+         weights = weights_raw * self.n_heads**-0.5
++        weights = _match_repeated_query_heads(weights)
+         return (weights.unsqueeze(-1) * self.softmax_scale).to(torch.float32)
+ 
+     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

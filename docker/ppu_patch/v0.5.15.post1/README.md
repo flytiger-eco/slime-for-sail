@@ -28,8 +28,8 @@ changes live in separate additive patches.
 | `sglang.patch.fixup.patch` | Corrects `docker/patch/v0.5.15.post1/sglang.patch` for the PPU tree (5 relocated hunks: `dsa_indexer.py` x3, `memory_pool.py`, `model_runner.py`). |
 | `sglang-top_p.patch.fixup.patch` | Corrects `sglang-top_p.patch` (1 relocated hunk: `disaggregation/utils.py`). |
 | `sglang-deterministic.patch.fixup.patch` | Corrects `sglang-deterministic.patch`: relocates the `dsa_backend.py` hunk, rewrites the `moe_runner/deep_gemm.py` and `token_dispatcher/deepep.py` sections to the PPU layout (re-nested branches / pre-existing `_masked_m_cache` line), and drops the 4 sections listed below. |
-| `sglang-ppu-extra.patch` | PPU-only sglang fixes applied after the community stack (8 files): `is_ppu` guards in `jit_kernel/dsa/__init__.py` and `eagle_worker_v2.py`, SAIL FLA routing to `pla.decode` (2 files), `Buffer/Config = None` ImportError placeholders in `deepep.py`, flashinfer import try/except in `flashinfer_utils.py`, DeepEP low-latency capability probe in `moe/utils.py`, namespace-package `resolve_name` fix in `hook_registry.py`. |
-| `slime.patch` | PPU-only slime fixes on v0.4.0: gloo barrier before `accelerator.ipc_collect()` (PP teardown race), empty `ASCEND_RT_VISIBLE_DEVICES` no longer misdetects NPU (Ray injects it empty), and `--rollout-health-check-timeout 10 -> 300` in the two quick-start cases. |
+| `sglang-ppu-extra.patch` | PPU-only sglang fixes applied after the community stack (9 files): `is_ppu` guards in `jit_kernel/dsa/__init__.py` and `eagle_worker_v2.py`, SAIL FLA routing to `pla.decode` (2 files), `Buffer/Config = None` ImportError placeholders in `deepep.py`, flashinfer import try/except in `flashinfer_utils.py`, DeepEP low-latency capability probe in `moe/utils.py` (both `resolve()` and `enable_low_latency()`), namespace-package `resolve_name` fix in `hook_registry.py`, and repeated-query head-gate expansion in `attention/dsa/dsa_indexer.py` (PPU fused/graph/no-q-scale gate paths). |
+| `slime.patch` | PPU-only slime fixes on v0.4.0: barrier on each IPC gather group before `accelerator.ipc_collect()` (PP teardown race), empty `ASCEND_RT_VISIBLE_DEVICES` no longer misdetects NPU (Ray injects it empty), and `--rollout-health-check-timeout 10 -> 300` in the two quick-start cases. |
 | `sgl-kernel-typename.patch` | Static form of the PPU nvcc fix: explicit `typename` on dependent `MmaConfig*::X` template arguments in `sgl-kernel/csrc/moe/fp8_blockwise_moe_kernel.cu` (18 occurrences; the Dockerfile keeps the count as a gate). |
 
 `sglang-release_hicache.patch` and `sglang-pull_weights.patch` apply to the PPU
@@ -67,6 +67,13 @@ community patches + extra patches to the pristine PPU sglang tree
 modified files**, with no other file touched; `slime.patch` (4 files),
 `sgl-kernel-typename.patch` (1 file) and the Megatron patches (11 files) were
 verified the same way against the image layers.
+
+Review fixes after that verification intentionally diverge from the reference
+image in three files: `moe/utils.py` (`enable_low_latency()` now also follows
+the capability probe), `attention/dsa/dsa_indexer.py` (PPU gate helpers expand
+heads after `_maybe_repeat_query_heads`), and slime's
+`update_weight_from_tensor.py` (barrier scoped to `self._ipc_gather_group`). All
+other files remain byte-identical.
 
 Working directory with the extraction/generation/verification scripts and
 logs: `/cpfs/share/mentu.ljw/ppu-port-20261214/`

@@ -1,12 +1,13 @@
 diff --git a/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py b/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py
-index dd06316b..1ab0075d 100644
+index dd06316b..86c0cc92 100644
 --- a/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py
 +++ b/slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py
-@@ -325,6 +325,7 @@ class UpdateWeightFromTensor:
+@@ -325,6 +325,8 @@ class UpdateWeightFromTensor:
              # then release CUDA IPC cache entries whose consumers (sglang engines)
              # have already closed their IPC handles.
              del refs, long_lived_tensors, hf_named_tensors
-+            dist.barrier(group=get_gloo_group())
++            if self._ipc_gather_group is not None:
++                dist.barrier(group=self._ipc_gather_group)
              accelerator.ipc_collect()
              accelerator.empty_cache()
  

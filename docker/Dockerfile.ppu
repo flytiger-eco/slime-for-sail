@@ -31,6 +31,7 @@ ARG MEGATRON_COMMIT=4b4acac9a1d28ea6829c8d4f566d75698a21249d
 ARG TMS_COMMIT=4d525cf378fdbfe7eb044909b8e66e112a508624
 ARG SLIME_COMMIT=v0.4.0
 ARG MAX_JOBS=64
+ARG SGL_KERNEL_COMPILE_THREADS=32
 
 ENV MAX_JOBS=${MAX_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
 ENV PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
@@ -101,12 +102,15 @@ RUN cd /root/sglang-for-sail && \
 # sgl-kernel 0.4.4 from the same tree (the ppu2.2.0 index only ships 0.4.5+): its
 # CMakeLists needs CMake >= 3.31 (base has 3.26), and wheel.packages must point at
 # python/sgl_kernel because scikit-build discovers python/sglang_kernel.
+# SGL_KERNEL_COMPILE_THREADS caps nvcc --threads inside each compile job
+# (MAX_JOBS only bounds the outer build jobs); its CMake default is 32.
 # CMAKE_TLS_VERIFY=0 keeps FetchContent working behind a TLS-intercepting proxy.
 RUN pip install "scikit-build-core>=0.10" "cmake>=3.31,<4" -i $MIRROR && \
     cd /root/sglang-for-sail/sgl-kernel && \
     cp pyproject_ppu.toml pyproject.toml && \
     export CMAKE_TLS_VERIFY=0 && \
-    pip install . --no-build-isolation --no-deps -C wheel.packages=python/sgl_kernel && \
+    pip install . --no-build-isolation --no-deps -C wheel.packages=python/sgl_kernel \
+      -C cmake.define.SGL_KERNEL_COMPILE_THREADS=${SGL_KERNEL_COMPILE_THREADS} && \
     rm -rf build
 
 # sglang runtime dependencies: minimal PPU-portable subset of python/pyproject.toml;
@@ -149,12 +153,15 @@ RUN pip install "nvidia-modelopt[torch]>=0.37.0" --no-build-isolation \
 
 # ============================== Install slime ==============================
 
-# slime.patch: gloo barrier before accelerator.ipc_collect() (PPU PP teardown
-# race), empty ASCEND_RT_VISIBLE_DEVICES no longer misdetects NPU (Ray injects
-# it empty for every actor), and the two quick-start cases widen the rollout
-# health probe 10 s -> 300 s (PPU GEMM JIT / engine wake-up exceed 10 s).
-RUN git clone --depth 1 --branch ${SLIME_COMMIT} https://github.com/THUDM/slime.git /root/slime && \
-    cd /root/slime && \
+# slime.patch: per-IPC-group barrier before accelerator.ipc_collect() (PPU PP
+# teardown race), empty ASCEND_RT_VISIBLE_DEVICES no longer misdetects NPU (Ray
+# injects it empty for every actor), and the two quick-start cases widen the
+# rollout health probe 10 s -> 300 s (PPU GEMM JIT / engine wake-up exceed 10 s).
+# Fetch by ref (tag or SHA) instead of clone --branch, which rejects SHA args.
+RUN git init -q /root/slime && cd /root/slime && \
+    git remote add origin https://github.com/THUDM/slime.git && \
+    git fetch -q --depth 1 origin ${SLIME_COMMIT} && \
+    git checkout -q --detach FETCH_HEAD && \
     git apply --check /tmp/ppu-patches/slime.patch && \
     git apply /tmp/ppu-patches/slime.patch && \
     pip install -e . --no-deps && \
@@ -199,7 +206,10 @@ RUN pip install --no-deps "tilelang==0.1.8+v0.2.0.ppu2.2.0" -i $PIP_INDEX && \
 # Megatron-LM patches from slime v0.4.0, reused verbatim (megatron.patch is
 # mandatory); they apply to the PPU build without any line-number drift.
 COPY docker/patch/${PATCH_VERSION}/megatron*.patch /root/Megatron-LM/
+# Megatron was cloned in an earlier layer, so refresh the index stat cache or
+# --3way (which implies --index) fails with "does not match index".
 RUN cd /root/Megatron-LM && \
+    git update-index --refresh && \
     for p in megatron.patch megatron-sglang-aligned.patch; do \
       git apply $p --3way || exit 1; \
       if git grep -n '^<<<<<<< ' -- .; then echo "$p conflicts" >&2; exit 1; fi; \
