@@ -174,10 +174,20 @@ index 6c308a9..743fe86 100644
              # deep_gemm and the rest of the sparse-attention stack at import time.
              from sglang.srt.layers.attention.dsa_backend import (
 diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
-index 2ceed7e..c886eac 100644
+index 2ceed7e..0bc2417 100644
 --- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
 +++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
-@@ -183,6 +183,15 @@ def _match_head_gate_q_scale(
+@@ -177,12 +177,25 @@
+ def _match_head_gate_q_scale(
+     weights: torch.Tensor, q_scale: torch.Tensor
+ ) -> torch.Tensor:
++    if not torch.is_tensor(q_scale):
++        # The BF16 indexer passes q_scale = 1; only the repeated query heads
++        # need to be matched in that case.
++        return _match_repeated_query_heads(weights)
+     if weights.shape[1] < q_scale.shape[1]:
+         assert q_scale.shape[1] % weights.shape[1] == 0
+         weights = weights.repeat_interleave(q_scale.shape[1] // weights.shape[1], dim=1)
      return weights
  
  
@@ -193,7 +203,7 @@ index 2ceed7e..c886eac 100644
  if is_ppu():
      print("<SAIL>: skipping dsa indexer optimization, fallback to original path")
      SKIP_OPT_PATH = True
-@@ -208,7 +217,11 @@ if _is_cuda:
+@@ -208,7 +221,11 @@
          q_scale: torch.Tensor,
      ) -> torch.Tensor:
          return torch.empty(
@@ -206,7 +216,7 @@ index 2ceed7e..c886eac 100644
              dtype=torch.float32,
              device=weights_raw.device,
          )
-@@ -223,6 +236,7 @@ if _is_cuda:
+@@ -223,6 +240,7 @@
          q_scale: torch.Tensor,
      ) -> torch.Tensor:
          weights = weights_raw * n_heads_inv_sqrt
@@ -214,7 +224,7 @@ index 2ceed7e..c886eac 100644
          return weights.unsqueeze(-1) * q_scale * softmax_scale
  
      def _scale_head_gate_no_q_scale_graph_fake_impl(
-@@ -231,7 +245,7 @@ if _is_cuda:
+@@ -231,7 +249,7 @@
          softmax_scale: float,
      ) -> torch.Tensor:
          return torch.empty(
@@ -223,7 +233,7 @@ index 2ceed7e..c886eac 100644
              dtype=torch.float32,
              device=weights_raw.device,
          )
-@@ -243,6 +257,7 @@ if _is_cuda:
+@@ -243,6 +261,7 @@
          softmax_scale: float,
      ) -> torch.Tensor:
          weights = weights_raw * n_heads_inv_sqrt
@@ -231,7 +241,7 @@ index 2ceed7e..c886eac 100644
          return weights.unsqueeze(-1) * softmax_scale
  
      def _logits_head_gate_graph_fake_impl(
-@@ -253,7 +268,7 @@ if _is_cuda:
+@@ -253,7 +272,7 @@
          q_scale: torch.Tensor,
      ) -> torch.Tensor:
          return torch.empty(
@@ -240,16 +250,19 @@ index 2ceed7e..c886eac 100644
              dtype=torch.float32,
              device=x.device,
          )
-@@ -281,7 +296,7 @@ if _is_cuda:
-         q_scale: torch.Tensor,
+@@ -278,10 +297,9 @@
+         weight: torch.Tensor,
+         n_heads_inv_sqrt: float,
+         softmax_scale: float,
+-        q_scale: torch.Tensor,
      ) -> torch.Tensor:
          return torch.empty(
 -            (x.shape[0], weight.shape[0], q_scale.shape[-1]),
-+            (x.shape[0], max(weight.shape[0], 32), q_scale.shape[-1]),
++            (x.shape[0], max(weight.shape[0], 32), 1),
              dtype=torch.float32,
              device=x.device,
          )
-@@ -295,6 +310,7 @@ if _is_cuda:
+@@ -295,6 +313,7 @@
      ) -> torch.Tensor:
          out = torch.mm(x, weight.t(), out_dtype=torch.float32)
          weights = out * n_heads_inv_sqrt
@@ -257,7 +270,7 @@ index 2ceed7e..c886eac 100644
          weights = weights.unsqueeze(-1) * softmax_scale
          return weights
  
-@@ -654,6 +670,7 @@ class Indexer(MultiPlatformOp):
+@@ -654,6 +673,7 @@
          # we have to pin the cast explicitly.
          weights = self._weights_proj_bf16_in_fp32_out(x)
          weights = weights * self.n_heads**-0.5
@@ -265,7 +278,7 @@ index 2ceed7e..c886eac 100644
          weights = weights.unsqueeze(-1) * self.softmax_scale
          return weights.to(torch.float32)
  
-@@ -667,11 +684,13 @@ class Indexer(MultiPlatformOp):
+@@ -667,11 +687,13 @@
      @torch.compile(dynamic=True)
      def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
          weights = weights_raw * self.n_heads**-0.5

@@ -41,6 +41,13 @@ jobs:
     name: Build Dockerfile.ppu
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 240
+    # The self-hosted runner is shared infrastructure. Never execute build
+    # code from fork PRs on it: pull_request runs use the workflow from the PR
+    # merge commit, so this gate must be combined with the repository setting
+    # that requires approval for outside collaborators (Actions > General).
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       packages: write

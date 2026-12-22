@@ -105,6 +105,8 @@ RUN cd /root/sglang-for-sail && \
 # SGL_KERNEL_COMPILE_THREADS caps nvcc --threads inside each compile job
 # (MAX_JOBS only bounds the outer build jobs); its CMake default is 32.
 # CMAKE_TLS_VERIFY=0 keeps FetchContent working behind a TLS-intercepting proxy.
+# Integrity does not depend on TLS here: every FetchContent_Declare in the
+# sgl-kernel tree pins its download with URL_HASH SHA256.
 RUN pip install "scikit-build-core>=0.10" "cmake>=3.31,<4" -i $MIRROR && \
     cd /root/sglang-for-sail/sgl-kernel && \
     cp pyproject_ppu.toml pyproject.toml && \
