@@ -1,8 +1,8 @@
 # Slime v0.4.0 on PPU (SAIL): port of slime v0.4.0 docker/Dockerfile, following
 # the AMD layout (Dockerfile.rocm + amd_patch). Deltas vs the CUDA Dockerfile are
 # sglang from flytiger-eco/sglang-for-sail, sgl-kernel 0.4.4 (dist name
-# sglang-kernel) built from that same tree, the PPU fla fork plus flytiger pla
-# kernels, and the runtime env defaults (HGGC_DEVICE_GRAPH=2, HF_HUB_DISABLE_XET=1).
+# sglang-kernel) as the flytiger prebuilt PPU wheel, the PPU fla fork plus flytiger
+# pla kernels, and the runtime env defaults (HGGC_DEVICE_GRAPH=2, HF_HUB_DISABLE_XET=1).
 #
 # Patch strategy (see docker/ppu_patch/${PATCH_VERSION}/README.md):
 #   - The five official community sglang patches and both megatron patches are
@@ -11,7 +11,8 @@
 #     for the PPU sglang tree (patch-the-patch), then the corrected patches apply.
 #   - sglang-ppu-extra.patch carries the PPU-only sglang fixes.
 #   - slime.patch carries the PPU-only slime fixes and quick-start case tweaks.
-#   - sgl-kernel-typename.patch is the static form of the PPU nvcc typename fix.
+#   - sgl-kernel is not built from source: the prebuilt PPU wheel is installed from
+#     the flytiger PyPI index (see the sgl-kernel step below).
 #
 # Build from the repository root (needs the docker/ build context):
 #   docker build -f docker/Dockerfile.ppu --network=host \
@@ -31,7 +32,6 @@ ARG MEGATRON_COMMIT=4b4acac9a1d28ea6829c8d4f566d75698a21249d
 ARG TMS_COMMIT=4d525cf378fdbfe7eb044909b8e66e112a508624
 ARG SLIME_COMMIT=v0.4.0
 ARG MAX_JOBS=64
-ARG SGL_KERNEL_COMPILE_THREADS=32
 
 ENV MAX_JOBS=${MAX_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
 ENV PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
@@ -90,34 +90,18 @@ RUN pip install --no-deps --no-build-isolation -i $PIP_INDEX  \
     "torch_c_dlpack_ext==0.1.5" \
     "triton_kernels==0.1.0"
 
-# PPU's nvcc needs an explicit `typename` on the dependent MmaConfig*::X template
-# arguments (18 sites). sgl-kernel-typename.patch is the static form of that fix;
-# keep the occurrence count as a gate against sgl-kernel source drift.
-RUN cd /root/sglang-for-sail && \
-    git apply --check /tmp/ppu-patches/sgl-kernel-typename.patch && \
-    git apply /tmp/ppu-patches/sgl-kernel-typename.patch && \
-    test "$(grep -o 'typename MmaConfig' sgl-kernel/csrc/moe/fp8_blockwise_moe_kernel.cu | wc -l)" = 18 && \
-    echo "sgl-kernel typename patch OK"
-
-# sgl-kernel 0.4.4 from the same tree (the ppu2.2.0 index only ships 0.4.5+): its
-# CMakeLists needs CMake >= 3.31 (base has 3.26), and wheel.packages must point at
-# python/sgl_kernel because scikit-build discovers python/sglang_kernel.
-# SGL_KERNEL_COMPILE_THREADS caps nvcc --threads inside each compile job
-# (MAX_JOBS only bounds the outer build jobs); its CMake default is 32.
-# CMAKE_TLS_VERIFY=0 keeps FetchContent working behind a TLS-intercepting proxy.
-# Integrity does not depend on TLS here: every FetchContent_Declare in the
-# sgl-kernel tree pins its download with URL_HASH SHA256.
-RUN pip install "scikit-build-core>=0.10" "cmake>=3.31,<4" -i $MIRROR && \
-    cd /root/sglang-for-sail/sgl-kernel && \
-    cp pyproject_ppu.toml pyproject.toml && \
-    export CMAKE_TLS_VERIFY=0 && \
-    pip install . --no-build-isolation --no-deps -C wheel.packages=python/sgl_kernel \
-      -C cmake.define.SGL_KERNEL_COMPILE_THREADS=${SGL_KERNEL_COMPILE_THREADS} && \
-    rm -rf build
+# sgl-kernel 0.4.4 as flytiger's prebuilt PPU wheel (same approach as miles-for-sail),
+# instead of a source build that dominated the image build time. The index entry is a
+# small sdist whose setup.py downloads the wheel matching this torch/ubuntu/CUDA/SDK
+# combination (torch 2.11.0, ubuntu2404, cu130, cp312, SDK 2.2.1), so the step is a
+# download plus a Python assertion on the installed version.
+RUN pip install --no-deps -i $PIP_INDEX 'sglang_kernel==0.4.4+v0.2.0.ppu2.2.1' && \
+    python3 -c 'from importlib.metadata import version; assert version("sglang-kernel") == "0.4.4+v0.2.0.ppu2.2.1"'
 
 # sglang runtime dependencies: minimal PPU-portable subset of python/pyproject.toml;
 # the PPU kernel wheels are imported right after, while sgl_kernel is only
-# layout-checked (no PPU is present at build time).
+# layout-checked (no PPU is present at build time; the prebuilt wheel keeps its
+# native libraries directly in the sgl_kernel package, without sm*/ subdirs).
 RUN pip install -i $MIRROR \
     "aiohttp" "apache-tvm-ffi==0.1.11" "blobfile==3.0.0" "compressed-tensors" \
     "distro" "easydict" "einops" "fastapi" "gguf" "interegular" "ipython" \
@@ -130,7 +114,7 @@ RUN pip install -i $MIRROR \
     "uvicorn" "uvloop" "watchfiles" "xgrammar==0.2.1" && \
     python3 -c "import sglang; print('sglang', sglang.__version__, 'import OK')" && \
     python3 -c "import acext, deep_ep, deep_gemm, fast_hadamard_transform, flash_attn, flash_attn_3, flash_mla, flashinfer, mooncake, torch_c_dlpack_ext, triton_kernels; print('ppu kernel wheels OK')" && \
-    python3 -c "import importlib.util as u, glob, os; d = os.path.dirname(u.find_spec('sgl_kernel').origin); assert os.path.isfile(d + '/gemm.py') and glob.glob(d + '/sm*/common_ops*.so'); print('sgl-kernel layout OK')"
+    python3 -c "import importlib.util as u, glob, os; d = os.path.dirname(u.find_spec('sgl_kernel').origin); assert os.path.isfile(d + '/gemm.py') and glob.glob(d + '/*common_ops*.so') and glob.glob(d + '/spatial_ops*.so'); print('sgl-kernel layout OK')"
 
 # ============================== slime dependencies ==============================
 

@@ -135,12 +135,10 @@ jobs:
           file: docker/Dockerfile.ppu
           platforms: linux/amd64
           # Self-hosted x86-ubuntu2404-8-32 node (8 vCPU / 32 GB, same label as
-          # sglang-for-sail's PPU image workflows). Cap both the outer build jobs
-          # and sgl-kernel's nvcc --threads; the Dockerfile defaults (64 / 32) are
-          # sized for much larger builders.
+          # sglang-for-sail's PPU image workflows). Cap the outer build jobs; the
+          # Dockerfile default (64) is sized for much larger builders.
           build-args: |
             MAX_JOBS=4
-            SGL_KERNEL_COMPILE_THREADS=2
           load: ${{ steps.meta.outputs.push != 'true' }}
           push: ${{ steps.meta.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}

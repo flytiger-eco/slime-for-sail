@@ -14,7 +14,7 @@ changes live in separate additive patches.
 | ---------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------- |
 | Slime            | v0.4.0 (`0b0c277d`)                                         | [THUDM/slime](https://github.com/THUDM/slime/tree/v0.4.0)               |
 | SGLang (PPU)     | `archived/v0.5.15.post1` (`808375f03c023b6c38e7175a2f351c3617d79229`) | [flytiger-eco/sglang-for-sail](https://github.com/flytiger-eco/sglang-for-sail) |
-| sgl-kernel       | 0.4.4, built from the same sglang-for-sail tree (`pyproject_ppu.toml`) | same sglang-for-sail tree                                              |
+| sgl-kernel       | `0.4.4+v0.2.0.ppu2.2.1` (sgl-kernel 0.4.4), flytiger prebuilt PPU wheel | flytiger PyPI index (`sglang_kernel==0.4.4+v0.2.0.ppu2.2.1`), same approach as miles-for-sail |
 | Megatron-LM      | `4b4acac9a1d28ea6829c8d4f566d75698a21249d` (core v0.19.2)   | [NVIDIA/Megatron-LM](https://github.com/NVIDIA/Megatron-LM)             |
 | fla (PPU fork)   | `e992aa4ffc0f062d3b2c618553941a094383d7bf` + `pla==1.0.0`   | [t-head/flash-linear-attention-for-sail](https://github.com/t-head/flash-linear-attention-for-sail) |
 | torch_memory_saver | `4d525cf378fdbfe7eb044909b8e66e112a508624`                | [zhuzilin/torch_memory_saver](https://github.com/zhuzilin/torch_memory_saver) |
@@ -30,7 +30,6 @@ changes live in separate additive patches.
 | `sglang-deterministic.patch.fixup.patch` | Corrects `sglang-deterministic.patch`: relocates the `dsa_backend.py` hunk, rewrites the `moe_runner/deep_gemm.py` and `token_dispatcher/deepep.py` sections to the PPU layout (re-nested branches / pre-existing `_masked_m_cache` line), and drops the 4 sections listed below. |
 | `sglang-ppu-extra.patch` | PPU-only sglang fixes applied after the community stack (9 files): `is_ppu` guards in `jit_kernel/dsa/__init__.py` and `eagle_worker_v2.py`, SAIL FLA routing to `pla.decode` (2 files), `Buffer/Config = None` ImportError placeholders in `deepep.py`, flashinfer import try/except in `flashinfer_utils.py`, DeepEP low-latency capability probe in `moe/utils.py` (both `resolve()` and `enable_low_latency()`), namespace-package `resolve_name` fix in `hook_registry.py`, and repeated-query head-gate expansion in `attention/dsa/dsa_indexer.py` (PPU fused/graph/no-q-scale gate paths, including the scalar `q_scale = 1` BF16 path and the no-q-scale graph fake signature). |
 | `slime.patch` | PPU-only slime fixes on v0.4.0: barrier on each IPC gather group before `accelerator.ipc_collect()` (PP teardown race), empty `ASCEND_RT_VISIBLE_DEVICES` no longer misdetects NPU (Ray injects it empty), and `--rollout-health-check-timeout 10 -> 300` in the two quick-start cases. |
-| `sgl-kernel-typename.patch` | Static form of the PPU nvcc fix: explicit `typename` on dependent `MmaConfig*::X` template arguments in `sgl-kernel/csrc/moe/fp8_blockwise_moe_kernel.cu` (18 occurrences; the Dockerfile keeps the count as a gate). |
 
 `sglang-release_hicache.patch` and `sglang-pull_weights.patch` apply to the PPU
 tree without any fixup. Both Megatron patches apply without drift (verified
@@ -46,7 +45,11 @@ plus the conflict-marker gate, matching the community Dockerfile.
    `sglang-pull_weights.patch`, `sglang-deterministic.patch`, then
    `sglang-ppu-extra.patch`. Each step is gated by `git apply --check` and a
    conflict-marker grep.
-4. `sgl-kernel-typename.patch` before building sgl-kernel; `slime.patch` right
+4. sgl-kernel is not built from this tree: the Dockerfile installs the flytiger
+   prebuilt wheel `sglang_kernel==0.4.4+v0.2.0.ppu2.2.1`. (The reference image's
+   source build needed a PPU nvcc `typename` fix in
+   `sgl-kernel/csrc/moe/fp8_blockwise_moe_kernel.cu`; a compile-only fix like that
+   is not relevant to the prebuilt wheel.) `slime.patch` is applied right
    after cloning slime; Megatron patches after cloning Megatron-LM.
 
 ## Sections dropped from sglang-deterministic.patch (and why)
@@ -64,9 +67,10 @@ The stack was generated and verified offline against the reference image
 `...slime0.4.0-py312-20261111` (image id `e6f2d9a9dd8e`): applying fixups +
 community patches + extra patches to the pristine PPU sglang tree
 (`808375f`) reproduces the image's patched tree **byte-for-byte for all 70
-modified files**, with no other file touched; `slime.patch` (4 files),
-`sgl-kernel-typename.patch` (1 file) and the Megatron patches (11 files) were
-verified the same way against the image layers.
+modified files), with no other file touched; `slime.patch` (4 files) and the
+Megatron patches (11 files) were verified the same way against the image layers.
+The reference image built sgl-kernel from the sglang-for-sail tree; the Dockerfile
+now installs flytiger's prebuilt wheel instead (see the version table above).
 
 Review fixes after that verification intentionally diverge from the reference
 image in three files: `moe/utils.py` (`enable_low_latency()` now also follows
