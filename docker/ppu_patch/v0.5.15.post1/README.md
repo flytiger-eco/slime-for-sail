@@ -38,19 +38,29 @@ plus the conflict-marker gate, matching the community Dockerfile.
 
 ## Apply order (as in Dockerfile.ppu)
 
-1. Stage `docker/patch/v0.5.15.post1/sglang*.patch` into a scratch directory.
+The source trees (sglang-for-sail, Megatron-LM, slime) are cloned and installed
+editable in their pristine state first, together with every pip install; none of
+those layers depends on the patch files. All patches are applied afterwards in
+the Dockerfile's final "Patches" stage, so a patch change only rebuilds the last
+few layers. The order inside that stage is:
+
+1. Stage `docker/patch/v0.5.15.post1/sglang*.patch` and `megatron*.patch`, plus
+   this directory, into scratch directories.
 2. Apply every `*.fixup.patch` there (`git apply`, targets the `.patch` files).
 3. In the sglang-for-sail checkout apply, in order: `sglang.patch`,
    `sglang-top_p.patch`, `sglang-release_hicache.patch`,
    `sglang-pull_weights.patch`, `sglang-deterministic.patch`, then
    `sglang-ppu-extra.patch`. Each step is gated by `git apply --check` and a
    conflict-marker grep.
-4. sgl-kernel is not built from this tree: the Dockerfile installs the flytiger
-   prebuilt wheel `sglang_kernel==0.4.4+v0.2.0.ppu2.2.1`. (The reference image's
-   source build needed a PPU nvcc `typename` fix in
-   `sgl-kernel/csrc/moe/fp8_blockwise_moe_kernel.cu`; a compile-only fix like that
-   is not relevant to the prebuilt wheel.) `slime.patch` is applied right
-   after cloning slime; Megatron patches after cloning Megatron-LM.
+4. `slime.patch` on slime; then the Megatron patches (`--3way`) on Megatron-LM.
+5. Gate the result with `compileall` on the three patched trees and imports of
+   the patched sglang modules.
+
+sgl-kernel is not built from this tree: the Dockerfile installs the flytiger
+prebuilt wheel `sglang_kernel==0.4.4+v0.2.0.ppu2.2.1`. (The reference image's
+source build needed a PPU nvcc `typename` fix in
+`sgl-kernel/csrc/moe/fp8_blockwise_moe_kernel.cu`; a compile-only fix like that
+is not relevant to the prebuilt wheel.)
 
 ## Sections dropped from sglang-deterministic.patch (and why)
 
