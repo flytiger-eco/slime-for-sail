@@ -37,6 +37,11 @@
 
 - `known1`：PPU 精度门控断言失败（8 条）；
 - `known2`：nixl 传输段错误 / Ray object-release 回调崩溃（2 条）；
+- `known3`：810E 暂不支持：FP8 rollout 的 MoE 专家需要 DeepGEMM 的 FP8 分组 GEMM，PPU `deep_gemm`
+  wheel 在 810E 上没有这个内核（`Support for AIU_LOAD has not been enabled`）。共 2 条：
+  `test_qwen3_30B_A3B.py`、`test_qwen3_30B_A3B_r3.py`（`use_fp8_rollout=1` + `use_deepep=1`）。
+  根因与所需条件见 `docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md` 的 "Not fixable by a patch"；
+  wheel 补齐后用例会通过，按 positive deviation 报出，届时把这两行从基线删除；
 - `border`：允许 pass/fail 的边界用例（`test_qwen2.5_0.5B_fanout_short.py`）。
 
 判定由 `.github/scripts/ppu/classify_result.py` 完成：
@@ -49,6 +54,9 @@
 - `known2` 仅接受 Ray object-release 回调崩溃链（`free_actor_object_callback` +
   `PyTraceBack_Here`/`PyException_GetTraceback` + `SYSTEM_ERROR`），或
   `SYSTEM_ERROR` + `nixl`；裸 `Segmentation fault`/`SIGSEGV` 不再放行。
+- `known3` 仅接受完整日志中出现 DeepGEMM 的设备断言原文
+  `Support for AIU_LOAD has not been enabled for PPU0015_AIU_LOAD_IMPL`（该断言在日志里出现
+  几千行、且远在末尾 600 行之前，所以不按 tail 匹配）。
 - 仅当失败日志命中对应类别的 signature 时才按 expected-fail 放行（GitHub notice，退出码 0）；
 - `border` 用例失败也放行；known/border 用例通过记为 positive deviation，不报错；
 - 超时（timeout）一律判失败，即使用例属于 known/border；

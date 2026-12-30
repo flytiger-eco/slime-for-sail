@@ -30,6 +30,12 @@ changes live in separate additive patches.
 | `sglang-deterministic.patch.fixup.patch` | Corrects `sglang-deterministic.patch`: relocates the `dsa_backend.py` hunk, rewrites the `moe_runner/deep_gemm.py` and `token_dispatcher/deepep.py` sections to the PPU layout (re-nested branches / pre-existing `_masked_m_cache` line), and drops the 4 sections listed below. |
 | `sglang-ppu-extra.patch` | PPU-only sglang fixes applied after the community stack (9 files): `is_ppu` guards in `jit_kernel/dsa/__init__.py` and `eagle_worker_v2.py`, SAIL FLA routing to `pla.decode` (2 files), `Buffer/Config = None` ImportError placeholders in `deepep.py`, flashinfer import try/except in `flashinfer_utils.py`, DeepEP low-latency capability probe in `moe/utils.py` (both `resolve()` and `enable_low_latency()`), namespace-package `resolve_name` fix in `hook_registry.py`, and repeated-query head-gate expansion in `attention/dsa/dsa_indexer.py` (PPU fused/graph/no-q-scale gate paths, including the scalar `q_scale = 1` BF16 path and the no-q-scale graph fake signature). |
 | `slime.patch` | PPU-only slime fixes on v0.4.0: barrier on each IPC gather group before `accelerator.ipc_collect()` (PP teardown race), empty `ASCEND_RT_VISIBLE_DEVICES` no longer misdetects NPU (Ray injects it empty), and `--rollout-health-check-timeout 10 -> 300` in the two quick-start cases. |
+| `sglang-ppu-810e-deepep-ll-gate.patch` | 810E fix PPU-SGL-10: DeepEP low-latency is unsupported below compute capability 8.9 (810E reports 8.0); `auto`/`low_latency` resolve to normal dispatch and the deepep backend disables CUDA graphs. |
+| `sglang-ppu-810e-health-check-timeout.patch` | 810E fix PPU-SGL-11: `SGLANG_HEALTH_CHECK_TIMEOUT` defaults to 300 s on 810E and the flashinfer sampling module is built in `Sampler.__init__` there (first-batch JIT builds exceeded the 20 s health check); 890 keeps the 20 s default and the first-batch build. |
+| `sglang-ppu-810e-memsaver-cuda-graph.patch` | 810E fix PPU-SGL-12: on 810E `SGLANG_MEMORY_SAVER_CUDA_GRAPH` is ignored; CUDA graph memory stays outside torch_memory_saver (graph replay through its VMM hooks segfaulted in the PD decode engine). 890 keeps the switch. |
+| `sglang-ppu-810e-fp8-marlin-prebuild.patch` | 810E fix PPU-SGL-13: the Marlin JIT module used by FP8 linear layers is built while the model is constructed instead of on the first batch (the build takes about 8 minutes on 810E and exceeded the scheduler watchdog). |
+| `sglang-ppu-810e-ep-scatter-fp8-view.patch` | 810E fix PPU-SGL-14: `ep_scatter_sail` hands FP8 tensors to its Triton kernel as `uint8` views, because the PPU Triton compiler rejects FP8 pointer arguments on 810E (first batch of the DeepEP normal dispatch path). |
+| `PATCH-LOG.md` | Ledger of every PPU patch ID: target files, problem solved, hardware, date, removal condition and verification history. Read it before adding or changing a patch. |
 
 `sglang-release_hicache.patch` and `sglang-pull_weights.patch` apply to the PPU
 tree without any fixup. Both Megatron patches apply without drift (verified
@@ -50,7 +56,8 @@ few layers. The order inside that stage is:
 3. In the sglang-for-sail checkout apply, in order: `sglang.patch`,
    `sglang-top_p.patch`, `sglang-release_hicache.patch`,
    `sglang-pull_weights.patch`, `sglang-deterministic.patch`, then
-   `sglang-ppu-extra.patch`. Each step is gated by `git apply --check` and a
+   `sglang-ppu-extra.patch`, then the `sglang-ppu-810e-*.patch` files in
+   `PATCH-LOG.md` ID order. Each step is gated by `git apply --check` and a
    conflict-marker grep.
 4. `slime.patch` on slime; then the Megatron patches (`--3way`) on Megatron-LM.
 5. Gate the result with `compileall` on the three patched trees and imports of
@@ -88,6 +95,12 @@ the capability probe), `attention/dsa/dsa_indexer.py` (PPU gate helpers expand
 heads after `_maybe_repeat_query_heads`), and slime's
 `update_weight_from_tensor.py` (barrier scoped to `self._ipc_gather_group`). All
 other files remain byte-identical.
+
+The 810E-only patches (`sglang-ppu-810e-*.patch`, added 2026-12) are not part of
+that equivalence: they change `moe/utils.py`, `server_args.py`, `http_server.py`,
+`sampler.py`, `torch_memory_saver_adapter.py`, the three CUDA graph backends and
+the two custom all-reduce modules on top of the verified tree. `PATCH-LOG.md`
+lists them with their verification runs.
 
 Working directory with the extraction/generation/verification scripts and
 logs: `/cpfs/share/mentu.ljw/ppu-port-20261214/`

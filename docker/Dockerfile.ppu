@@ -10,6 +10,8 @@
 #   - *.fixup.patch first correct the community patches' line numbers/context
 #     for the PPU sglang tree (patch-the-patch), then the corrected patches apply.
 #   - sglang-ppu-extra.patch carries the PPU-only sglang fixes.
+#   - sglang-ppu-810e-*.patch carry the 810E-only fixes, one file per issue, applied
+#     after sglang-ppu-extra.patch in PATCH-LOG.md ID order.
 #   - slime.patch carries the PPU-only slime fixes and quick-start case tweaks.
 #   - Every source tree is installed editable and patched afterwards, in the
 #     "Patches" stage near the end of this file: all the heavy pip/clone layers
@@ -227,6 +229,14 @@ RUN cd /root/sglang-for-sail && \
     git apply /tmp/ppu-patches/sglang-ppu-extra.patch && \
     if git grep -n '^<<<<<<< ' -- .; then echo "sglang-ppu-extra.patch conflicts" >&2; exit 1; fi
 
+# 810E-only sglang fixes, one patch per issue (IDs and removal conditions in
+# docker/ppu_patch/${PATCH_VERSION}/PATCH-LOG.md), applied in ID order.
+RUN cd /root/sglang-for-sail && \
+    for p in sglang-ppu-810e-deepep-ll-gate sglang-ppu-810e-health-check-timeout sglang-ppu-810e-memsaver-cuda-graph sglang-ppu-810e-fp8-marlin-prebuild sglang-ppu-810e-ep-scatter-fp8-view; do \
+      git apply --check /tmp/ppu-patches/$p.patch && git apply /tmp/ppu-patches/$p.patch || exit 1; \
+      if git grep -n '^<<<<<<< ' -- .; then echo "$p conflicts" >&2; exit 1; fi; \
+    done
+
 # slime.patch: per-IPC-group barrier before accelerator.ipc_collect() (PPU PP
 # teardown race), empty ASCEND_RT_VISIBLE_DEVICES no longer misdetects NPU (Ray
 # injects it empty for every actor), and the two quick-start cases widen the
@@ -252,7 +262,7 @@ RUN cd /root/Megatron-LM && \
 RUN rm -rf /tmp/sgl-patches /tmp/ppu-patches && \
     python3 -m compileall -q /root/sglang-for-sail/python/sglang /root/slime/slime /root/Megatron-LM/megatron && \
     python3 -c "import sglang; print('sglang', sglang.__version__, 'import OK')" && \
-    python3 -c "import sglang.srt.model_executor.model_runner, sglang.srt.layers.moe.utils, sglang.srt.layers.attention.dsa.dsa_indexer; print('patched sglang modules import OK')"
+    python3 -c "import sglang.srt.model_executor.model_runner, sglang.srt.layers.moe.utils, sglang.srt.layers.attention.dsa.dsa_indexer, sglang.srt.utils.torch_memory_saver_adapter; print('patched sglang modules import OK')"
 
 # ============================== Runtime environment ==============================
 

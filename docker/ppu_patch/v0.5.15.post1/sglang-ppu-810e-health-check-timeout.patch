@@ -1,0 +1,67 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 2c60598..717dbb7 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -166,7 +166,9 @@ from sglang.srt.utils import (
+     add_prometheus_track_response_middleware,
+     delete_directory,
+     get_bool_env_var,
++    get_device_sm,
+     is_mps,
++    is_ppu,
+     kill_process_tree,
+     set_uvicorn_logging_configs,
+ )
+@@ -185,7 +187,14 @@ logger = logging.getLogger(__name__)
+ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+ 
+ # Global constants
+-HEALTH_CHECK_TIMEOUT = int(os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 20))
++# PPU patch PPU-SGL-11: the 20 s default is shorter than the first-call JIT builds on PPU-ZW810E
++# (flashinfer sampling module, Triton autotune, tvm_ffi load_inline). They block the scheduler while
++# an idle-looking engine is probed, so the probe reports 503 and slime retires healthy engines.
++# Only 810E (compute capability < 8.9) gets the longer default; PPU 890 keeps 20 s
++# (docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md).
++HEALTH_CHECK_TIMEOUT = int(
++    os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 300 if is_ppu() and get_device_sm() < 89 else 20)
++)
+ WAIT_WEIGHTS_READY_TIMEOUT = int(os.getenv("SGLANG_WAIT_WEIGHTS_READY_TIMEOUT", 120))
+ 
+ 
+diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
+index 56dd093..e24da40 100644
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -26,8 +26,10 @@ from sglang.srt.server_args import get_global_server_args
+ from sglang.srt.utils.async_probe import sanitize_nan_logits
+ from sglang.srt.utils.common import (
+     get_bool_env_var,
++    get_device_sm,
+     is_cuda,
+     is_hip,
++    is_ppu,
+     is_musa,
+     is_npu,
+ )
+@@ -87,6 +89,21 @@ class Sampler(nn.Module):
+         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
+         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
+         self.use_ascend_backend = get_flags().sampling_backend == "ascend"
++        # PPU patch PPU-SGL-11: build the flashinfer sampling JIT module while the model is loaded
++        # instead of on the first sampled batch, where it stalls the scheduler. The stall only
++        # exceeds the health-check budget on PPU-ZW810E, so other devices are left unchanged
++        # (PATCH-LOG.md).
++        if (
++            is_ppu()
++            and get_device_sm() < 89
++            and get_flags().sampling_backend == "flashinfer"
++        ):
++            try:
++                from flashinfer.sampling import get_sampling_module
++
++                get_sampling_module()
++            except Exception as e:
++                logger.warning(f"Failed to prebuild the flashinfer sampling module: {e}")
+ 
+     def _preprocess_logits(
+         self, logits: torch.Tensor, sampling_info: SamplingBatchInfo

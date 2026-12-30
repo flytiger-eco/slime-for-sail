@@ -1,0 +1,29 @@
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 06a3156..73fd1f0 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -81,6 +81,7 @@ from sglang.srt.layers.quantization.utils import (
+ )
+ from sglang.srt.layers.utils import copy_or_rebind_param
+ from sglang.srt.runtime_context import get_parallel
++from sglang.srt.utils.common import get_device_sm
+ from sglang.srt.utils import (
+     cpu_has_amx_support,
+     get_bool_env_var,
+@@ -509,6 +510,16 @@ class Fp8LinearMethod(LinearMethodBase):
+         layer.orig_dtype = params_dtype
+         weight_loader = extra_weight_attrs.get("weight_loader")
+ 
++        # PPU patch PPU-SGL-13: PPU-ZW810E (compute capability 8.0) has no FP8 tensor-core path, so
++        # FP8 linear layers run the Marlin kernel, whose JIT module is built on first use. Building
++        # it there blocked the first batch for about 8 minutes (longer than the scheduler watchdog
++        # and the health check), so build it now, while the model is being constructed
++        # (docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md).
++        if self.use_marlin and _is_ppu and get_device_sm() < 89:
++            from sglang.jit_kernel.gptq_marlin import _jit_gptq_marlin_module
++
++            _jit_gptq_marlin_module(params_dtype)
++
+         if self.block_quant:
+             block_n, block_k = self.quant_config.weight_block_size
+             self.validate_block_quant_shapes(

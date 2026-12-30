@@ -1,0 +1,147 @@
+diff --git a/python/sglang/srt/distributed/device_communicators/custom_all_reduce.py b/python/sglang/srt/distributed/device_communicators/custom_all_reduce.py
+index e985846..0e3517e 100644
+--- a/python/sglang/srt/distributed/device_communicators/custom_all_reduce.py
++++ b/python/sglang/srt/distributed/device_communicators/custom_all_reduce.py
+@@ -19,6 +19,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import
+     is_weak_contiguous,
+ )
+ from sglang.srt.environ import envs
++from sglang.srt.utils.torch_memory_saver_adapter import memory_saver_cuda_graph_enabled
+ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+     is_in_tc_piecewise_cuda_graph,
+ )
+@@ -141,7 +142,7 @@ class CustomAllreduce:
+ 
+         self.disabled = False
+         self.original_disabled = False  # Ensure original_disabled == disabled
+-        self.tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
++        self.tms_cudagraph = memory_saver_cuda_graph_enabled()
+ 
+     @staticmethod
+     def create_shared_buffer(
+diff --git a/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py b/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py
+index a987077..460d5c8 100644
+--- a/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py
++++ b/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py
+@@ -17,6 +17,7 @@ from sglang.srt.distributed.device_communicators.vmm_utils import (
+     is_vmm_pointer,
+ )
+ from sglang.srt.environ import envs
++from sglang.srt.utils.torch_memory_saver_adapter import memory_saver_cuda_graph_enabled
+ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+     is_in_tc_piecewise_cuda_graph,
+ )
+@@ -63,7 +64,7 @@ class CustomAllReduceV2:
+         self.max_size = max(max_pull_size, max_push_size)
+         self.override_shot(None)  # set default config based on world size
+         self.override_algo: Optional[AllReduceAlgo] = None
+-        self.tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
++        self.tms_cudagraph = memory_saver_cuda_graph_enabled()
+         self.obj = get_custom_all_reduce_cls()(
+             rank=self.rank,
+             world_size=self.world_size,
+diff --git a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+index 0a2bd11..7c1d715 100644
+--- a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+@@ -43,7 +43,10 @@ from sglang.srt.model_executor.runner_utils.pool import (
+     get_or_create_global_graph_memory_pool,
+ )
+ from sglang.srt.utils import get_bool_env_var
+-from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
++from sglang.srt.utils.torch_memory_saver_adapter import (
++    TorchMemorySaverAdapter,
++    memory_saver_cuda_graph_enabled,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+@@ -75,8 +78,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
+         self._debug_eager = debug_eager
+         self._shared_output_buffer: Optional[Any] = None
+         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
+-            enable=enable_memory_saver
+-            and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
++            enable=enable_memory_saver and memory_saver_cuda_graph_enabled()
+         )
+         if (
+             self._memory_saver_adapter is not None
+diff --git a/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py b/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
+index 82fdb0f..bac493a 100644
+--- a/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
++++ b/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
+@@ -20,6 +20,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
+     checkCudaErrors,
+ )
+ from sglang.srt.utils import get_bool_env_var
++from sglang.srt.utils.torch_memory_saver_adapter import memory_saver_cuda_graph_enabled
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -314,7 +315,7 @@ class DedupedCudaGraphMixin:
+         return bool(
+             server_args is not None
+             and getattr(server_args, "enable_memory_saver", False)
+-            and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
++            and memory_saver_cuda_graph_enabled()
+         )
+ 
+     def build_deduped_cuda_graph(self):
+diff --git a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+index e475ed9..662ecc5 100644
+--- a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+@@ -34,7 +34,10 @@ from sglang.srt.model_executor.runner_utils.pool import (
+     get_or_create_global_graph_memory_pool,
+ )
+ from sglang.srt.utils import get_bool_env_var
+-from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
++from sglang.srt.utils.torch_memory_saver_adapter import (
++    TorchMemorySaverAdapter,
++    memory_saver_cuda_graph_enabled,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+@@ -62,8 +65,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
+         self._tp_group = cuda_graph_runner.model_runner.tp_group
+         self._capture_stream: Optional[torch.cuda.Stream] = None
+         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
+-            enable=enable_memory_saver
+-            and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
++            enable=enable_memory_saver and memory_saver_cuda_graph_enabled()
+         )
+ 
+     @contextmanager
+diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
+index ad98e59..e9b0810 100644
+--- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
++++ b/python/sglang/srt/utils/torch_memory_saver_adapter.py
+@@ -2,6 +2,8 @@ import logging
+ from abc import ABC
+ from contextlib import contextmanager
+ 
++from sglang.srt.utils.common import get_bool_env_var, get_device_sm, is_ppu
++
+ try:
+     import torch_memory_saver
+ 
+@@ -14,6 +16,18 @@ except ImportError as e:
+ logger = logging.getLogger(__name__)
+ 
+ 
++def memory_saver_cuda_graph_enabled() -> bool:
++    # PPU patch PPU-SGL-12: CUDA graph memory is only pauseable when it is allocated through the
++    # torch_memory_saver VMM hooks during capture. Replaying graphs captured that way is not
++    # reliable on PPU-ZW810E (EAGLE draft replay segfault), so on 810E the graph memory stays
++    # outside the memory saver; the graphs then stay resident while weights and KV cache are
++    # paused. PPU 890 and other devices keep the switch
++    # (docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md).
++    return get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH") and not (
++        is_ppu() and get_device_sm() < 89
++    )
++
++
+ class TorchMemorySaverAdapter(ABC):
+     @staticmethod
+     def create(enable: bool):
