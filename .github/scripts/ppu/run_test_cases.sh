@@ -5,7 +5,7 @@
 #   TEST_FILE                     test path relative to tests/ (or starting with tests/)
 #   TEST_ARGS                     extra CLI args split on whitespace
 #   NUM_GPUS                      allocated PPU card count
-#   EXPECT                        pass | known1 | known2 | known3 | border
+#   EXPECT                        pass | known1 | known2 | known3 | known4 | border
 #   CASE_ID                       unique log/result id (defaults to test basename)
 #   STRAW                         true/false (informational; image already has straw-queue)
 #   SLIME_TEST_USE_DEEPEP         env forwarded to the test (default 0)

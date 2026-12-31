@@ -42,6 +42,10 @@
   `test_qwen3_30B_A3B.py`、`test_qwen3_30B_A3B_r3.py`（`use_fp8_rollout=1` + `use_deepep=1`）。
   根因与所需条件见 `docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md` 的 "Not fixable by a patch"；
   wheel 补齐后用例会通过，按 positive deviation 报出，届时把这两行从基线删除；
+- `known4`：810E 暂不支持：确定性推理栈在 PPU wheel 中缺失（`deep_gemm.set_batch_invariant`、
+  `deep_ep` 的 `align_fp8_quantization`），用例的前置探针让 pytest 自行 skip（rc=0）。共 2 条：
+  `test_glm52_layerwise_zero_e2e.py`、`test_glm52_6layer_deterministic_e2e.py`。根因见同一个
+  "Not fixable by a patch"；wheel 补齐后用例会真正执行。
 - `border`：允许 pass/fail 的边界用例（`test_qwen2.5_0.5B_fanout_short.py`）。
 
 判定由 `.github/scripts/ppu/classify_result.py` 完成：
@@ -57,6 +61,9 @@
 - `known3` 仅接受完整日志中出现 DeepGEMM 的设备断言原文
   `Support for AIU_LOAD has not been enabled for PPU0015_AIU_LOAD_IMPL`（该断言在日志里出现
   几千行、且远在末尾 600 行之前，所以不按 tail 匹配）。
+- `known4` 仅接受 pytest 自行 skip 且日志同时含 `deterministic stack unavailable` 与
+  `AssertionError: DeepGEMM lacks set_batch_invariant` 的运行（rc=0，`skipped > 0`），
+  记 `FAIL-KNOWN-4` 放行；其它 skip 仍判 `FAIL-SKIPPED`。
 - 仅当失败日志命中对应类别的 signature 时才按 expected-fail 放行（GitHub notice，退出码 0）；
 - `border` 用例失败也放行；known/border 用例通过记为 positive deviation，不报错；
 - 超时（timeout）一律判失败，即使用例属于 known/border；

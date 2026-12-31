@@ -7,6 +7,9 @@
 #            which the PPU deep_gemm wheel does not provide for this device
 #            ("Support for AIU_LOAD has not been enabled"); see
 #            docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md, "Not fixable by a patch"
+#   known4 - unsupported on 810E: the deterministic inference stack is missing from the PPU
+#            wheels (deep_gemm.set_batch_invariant, deep_ep align_fp8_quantization), so the
+#            test self-skips (pytest "skipped", rc=0); see the same PATCH-LOG.md section
 #   border - boundary case; either pass or fail is accepted
 # Failures are only excused when the failure log matches the category's
 # signature (see classify_result.py). Timeouts are never excused. Cases not
@@ -23,4 +26,6 @@ test_qwen3.5_0.8B_gsm8k_short.py	known2	nixl transport segfault (Ray object-rele
 test_qwen3_4B_ppo_disaggregate.py	known2	nixl transport segfault (Ray object-release callback)
 test_qwen3_30B_A3B.py	known3	810E unsupported: DeepGEMM FP8 grouped GEMM device assert (AIU_LOAD), FP8 rollout with DeepEP
 test_qwen3_30B_A3B_r3.py	known3	810E unsupported: DeepGEMM FP8 grouped GEMM device assert (AIU_LOAD), FP8 rollout with DeepEP
+test_glm52_layerwise_zero_e2e.py	known4	810E unsupported: deterministic stack unavailable, test self-skips (DeepGEMM lacks set_batch_invariant)
+test_glm52_6layer_deterministic_e2e.py	known4	810E unsupported: deterministic stack unavailable, test self-skips (DeepGEMM lacks set_batch_invariant)
 test_qwen2.5_0.5B_fanout_short.py	border	allowed pass/fail boundary on PPU

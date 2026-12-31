@@ -46,10 +46,10 @@ index d600229..b454ff1 100644
              return self
  
 diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
-index eb55020..aa2ed30 100644
+index eb55020..eb7956d 100644
 --- a/python/sglang/srt/server_args.py
 +++ b/python/sglang/srt/server_args.py
-@@ -5168,8 +5168,18 @@ class ServerArgs:
+@@ -5168,8 +5168,27 @@ class ServerArgs:
              )
  
          if a2a_backend == "deepep":
@@ -60,8 +60,17 @@ index eb55020..aa2ed30 100644
 +            # so apply the same rule as deepep_mode=`normal` (see PATCH-LOG.md).
 +            from sglang.srt.layers.moe.utils import supports_deepep_low_latency
 +
++            # An explicit `low_latency` request falls back the same way: DeepEPMode.resolve()
++            # returns normal without low-latency support, and a dispatcher built for
++            # `low_latency` alone has no normal implementation.
++            if self.deepep_mode == "low_latency" and not supports_deepep_low_latency():
++                self.deepep_mode = "normal"
++                logger.warning(
++                    "deepep_mode=`low_latency` is changed to `normal` because low-latency "
++                    "dispatch is unsupported on this device"
++                )
 +            if self.deepep_mode == "normal" or (
-+                self.deepep_mode in ("auto", "low_latency") and not supports_deepep_low_latency()
++                self.deepep_mode == "auto" and not supports_deepep_low_latency()
 +            ):
 +                logger.warning(
 +                    "Cuda graph is disabled because deepep_mode=`normal` or "

@@ -111,8 +111,10 @@ RUN pip install -i $MIRROR \
 
 RUN pip install "ray[default]==2.54" -i $MIRROR
 
+# apex is pinned like transformer_engine: the private index already lists a newer
+# build than the one of the reference image (25.9+v0.1.0.ppu2.2.0).
 RUN pip install --no-build-isolation --no-deps -i $PIP_INDEX \
-    "transformer_engine[pytorch]==2.16+v0.1.0.ppu2.2.0" apex
+    "transformer_engine[pytorch]==2.16+v0.1.0.ppu2.2.0" "apex==25.9+v0.1.0.ppu2.2.0"
 
 RUN TMS_CUDA_MAJOR="${TMS_CUDA_MAJOR:-$(python -c 'import torch; print(torch.version.cuda.split(".")[0])')}" && \
     export TMS_CUDA_MAJOR && \

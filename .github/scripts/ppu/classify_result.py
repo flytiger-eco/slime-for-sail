@@ -14,10 +14,16 @@ from pathlib import Path
 
 DEFAULT_KNOWN = Path(__file__).resolve().with_name("known_failures.txt")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-VALID_CATEGORIES = {"known1", "known2", "known3", "border"}
+VALID_CATEGORIES = {"known1", "known2", "known3", "known4", "border"}
 # Known-3: the PPU DeepGEMM wheel has no FP8 grouped GEMM for 810E; the device
 # assert below is printed by the engine thousands of lines before the tail.
 KNOWN3_AIU_ASSERT = "Support for AIU_LOAD has not been enabled for PPU0015_AIU_LOAD_IMPL"
+# Known-4: the deterministic tests self-skip when the PPU wheels lack the
+# deterministic inference stack; the test exits 0 with `skipped > 0`.
+KNOWN4_SKIP_MARKERS = (
+    "deterministic stack unavailable",
+    "AssertionError: DeepGEMM lacks set_batch_invariant",
+)
 KNOWN1_METRIC_ASSERT = re.compile(r'assert\s+log_dict\["train/(?:kl_loss|ppo_kl)"\]\s*<\s*1e-8')
 KNOWN1_OPD_ASSERT = re.compile(
     r'assert\s+abs\(reduced_log_dict\["rollout/log_probs"\]\s*-\s*'
@@ -84,6 +90,12 @@ def classify_failure(test_file: str, log: str) -> str:
     return "NEW"
 
 
+def is_known4_skip(log: str) -> bool:
+    """The deterministic gate skipped because the PPU wheels lack the stack."""
+    text = strip_ansi(log)
+    return all(marker in text for marker in KNOWN4_SKIP_MARKERS)
+
+
 def load_known_failures(path: Path) -> dict[str, str]:
     known: dict[str, str] = {}
     if not path.is_file():
@@ -118,7 +130,7 @@ def main() -> int:
     ap.add_argument("--test-file", required=True)
     ap.add_argument("--log", required=True)
     ap.add_argument("--rc", type=int, required=True)
-    ap.add_argument("--expect", default=None, choices=["pass", "known1", "known2", "known3", "border"])
+    ap.add_argument("--expect", default=None, choices=["pass", "known1", "known2", "known3", "known4", "border"])
     ap.add_argument("--known-failures", type=Path, default=DEFAULT_KNOWN)
     ap.add_argument("--timeout", action="store_true", help="the test hit the runner timeout")
     ap.add_argument("--cpu", action="store_true", help="CPU/unit-test mode (rc only, no baseline)")
@@ -168,6 +180,18 @@ def main() -> int:
 
     if ns.rc == 0:
         if found and skipped > 0:
+            if expect == "known4" and is_known4_skip(log):
+                print(
+                    f"[classify] test={basename} mode=gpu expect={expect} rc={ns.rc} "
+                    f"status=FAIL-KNOWN-4 signature=KNOWN-4 {pytest_info}"
+                )
+                emit_annotation(
+                    "notice",
+                    "PPU expected failure",
+                    f"{basename} skipped as expected (FAIL-KNOWN-4, signature=KNOWN-4): "
+                    "deterministic inference stack unavailable in the PPU wheels",
+                )
+                return 0
             print(
                 f"[classify] test={basename} mode=gpu expect={expect} rc={ns.rc} "
                 f"status=FAIL-SKIPPED signature=- {pytest_info}"
@@ -212,7 +236,7 @@ def main() -> int:
     else:
         status = "FAIL-NEW"
         code = 1
-        if expect in ("known1", "known2", "known3"):
+        if expect in ("known1", "known2", "known3", "known4"):
             msg = (
                 f"{basename} failed with unexpected signature {signature} "
                 f"(expected {expect.upper().replace('KNOWN', 'KNOWN-')})"
