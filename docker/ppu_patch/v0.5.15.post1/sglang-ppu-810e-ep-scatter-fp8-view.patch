@@ -1,0 +1,20 @@
+diff --git a/python/sglang/srt/layers/moe/ep_moe/kernels.py b/python/sglang/srt/layers/moe/ep_moe/kernels.py
+index e9d9662..3f0465a 100644
+--- a/python/sglang/srt/layers/moe/ep_moe/kernels.py
++++ b/python/sglang/srt/layers/moe/ep_moe/kernels.py
+@@ -1226,6 +1226,15 @@ def ep_scatter_sail(
+     else:
+         scale_hidden_size = hidden_size // BLOCK_D
+ 
++    if _is_ppu and recv_x.dtype == torch.float8_e4m3fn and get_device_sm() < 89:
++        # PPU patch PPU-SGL-14: the PPU Triton on 810E rejects fp8 (e4m3) pointer arguments
++        # ("type fp8e4nv not supported in this architecture"), which made the DeepEP normal
++        # dispatch path fail on its first batch. This kernel only copies bytes, so hand the
++        # fp8 tensors to it as uint8 views; the storage and strides are unchanged
++        # (docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md).
++        recv_x = recv_x.view(torch.uint8)
++        output_tensor = output_tensor.view(torch.uint8)
++
+     assert m_indices.shape[0] % BLOCK_E == 0
+ 
+     _fwd_kernel_ep_scatter_1[(grid,)](

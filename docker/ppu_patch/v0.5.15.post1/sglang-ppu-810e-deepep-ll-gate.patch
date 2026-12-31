@@ -1,0 +1,81 @@
+diff --git a/python/sglang/srt/layers/moe/utils.py b/python/sglang/srt/layers/moe/utils.py
+index d600229..b454ff1 100644
+--- a/python/sglang/srt/layers/moe/utils.py
++++ b/python/sglang/srt/layers/moe/utils.py
+@@ -13,7 +13,7 @@ from sglang.srt.layers.dp_attention import (
+     is_dp_attention_enabled,
+ )
+ from sglang.srt.runtime_context import get_parallel
+-from sglang.srt.utils import is_cuda, is_npu
++from sglang.srt.utils import is_cuda, is_npu, is_ppu
+ 
+ _is_npu = is_npu()
+ 
+@@ -25,7 +25,13 @@ def supports_deepep_low_latency() -> bool:
+     global _DEEPEP_LOW_LATENCY_SUPPORTED
+     if _DEEPEP_LOW_LATENCY_SUPPORTED is None:
+         try:
+-            _DEEPEP_LOW_LATENCY_SUPPORTED = tuple(torch.cuda.get_device_capability()) >= (8, 0)
++            # PPU patch PPU-SGL-10: PPU-ZW810E reports compute capability (8, 0) and its deep_ep
++            # low-latency FP8 kernels assert cudaCompCap >= 89, so on PPU the probe follows the
++            # documented 8.9 threshold. Other devices keep the original (8, 0) threshold and
++            # PPU 890 (8, 9) is unaffected (docker/ppu_patch/v0.5.15.post1/PATCH-LOG.md).
++            _DEEPEP_LOW_LATENCY_SUPPORTED = torch.cuda.get_device_capability() >= (
++                (8, 9) if is_ppu() else (8, 0)
++            )
+         except Exception:
+             _DEEPEP_LOW_LATENCY_SUPPORTED = False
+     return _DEEPEP_LOW_LATENCY_SUPPORTED
+@@ -171,11 +177,18 @@ class DeepEPMode(Enum):
+         return self in [DeepEPMode.NORMAL, DeepEPMode.AUTO]
+ 
+     def enable_low_latency(self) -> bool:
++        # PPU patch PPU-SGL-10: an explicit low_latency mode falls back as well, otherwise the
++        # decode path would still reach the unsupported kernels (see PATCH-LOG.md).
++        if not supports_deepep_low_latency():
++            return False
+         return self == DeepEPMode.LOW_LATENCY or (
+             self == DeepEPMode.AUTO and supports_deepep_low_latency()
+         )
+ 
+     def resolve(self, is_extend_in_batch: bool) -> DeepEPMode:
++        # PPU patch PPU-SGL-10: without low-latency support every batch resolves to normal.
++        if not supports_deepep_low_latency():
++            return DeepEPMode.NORMAL
+         if self != DeepEPMode.AUTO:
+             return self
+ 
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index eb55020..eb7956d 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -5168,8 +5168,27 @@ class ServerArgs:
+             )
+ 
+         if a2a_backend == "deepep":
+-            if self.deepep_mode == "normal":
+-                logger.warning("Cuda graph is disabled because deepep_mode=`normal`")
++            # PPU patch PPU-SGL-10: normal dispatch cannot be captured in a CUDA graph, and on hardware
++            # without DeepEP low-latency support (PPU-ZW810E) every decode batch resolves to normal,
++            # so apply the same rule as deepep_mode=`normal` (see PATCH-LOG.md).
++            from sglang.srt.layers.moe.utils import supports_deepep_low_latency
++
++            # An explicit `low_latency` request falls back the same way: DeepEPMode.resolve()
++            # returns normal without low-latency support, and a dispatcher built for
++            # `low_latency` alone has no normal implementation.
++            if self.deepep_mode == "low_latency" and not supports_deepep_low_latency():
++                self.deepep_mode = "normal"
++                logger.warning(
++                    "deepep_mode=`low_latency` is changed to `normal` because low-latency "
++                    "dispatch is unsupported on this device"
++                )
++            if self.deepep_mode == "normal" or (
++                self.deepep_mode == "auto" and not supports_deepep_low_latency()
++            ):
++                logger.warning(
++                    "Cuda graph is disabled because deepep_mode=`normal` or "
++                    "low-latency dispatch is unsupported on this device"
++                )
+                 self.cuda_graph_config.decode.backend = Backend.DISABLED
+                 self.cuda_graph_config.prefill.backend = Backend.DISABLED
+             logger.warning(

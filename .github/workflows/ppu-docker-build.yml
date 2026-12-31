@@ -39,8 +39,15 @@ concurrency:
 jobs:
   build:
     name: Build Dockerfile.ppu
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 240
+    # The self-hosted runner is shared infrastructure. Never execute build
+    # code from fork PRs on it: pull_request runs use the workflow from the PR
+    # merge commit, so this gate must be combined with the repository setting
+    # that requires approval for outside collaborators (Actions > General).
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       packages: write
@@ -55,14 +62,6 @@ jobs:
       - name: Check Dockerfile.ppu presence
         id: has_dockerfile
         run: echo "exists=$(test -f docker/Dockerfile.ppu && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      - name: Free disk space
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker system prune -af
-          df -h /
 
       - name: Set up Docker Buildx
         if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
@@ -135,6 +134,11 @@ jobs:
           context: .
           file: docker/Dockerfile.ppu
           platforms: linux/amd64
+          # Self-hosted x86-ubuntu2404-8-32 node (8 vCPU / 32 GB, same label as
+          # sglang-for-sail's PPU image workflows). Cap the outer build jobs; the
+          # Dockerfile default (64) is sized for much larger builders.
+          build-args: |
+            MAX_JOBS=4
           load: ${{ steps.meta.outputs.push != 'true' }}
           push: ${{ steps.meta.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
